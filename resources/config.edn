@@ -12,10 +12,19 @@
  :biff.system-properties/clojure.main.report "stderr"
 
  :biff.tasks/css-output "target/resources/public/css/main.css"
- :biff.tasks/deploy-cmd ["git" "push" "prod" "master"]
  :biff.tasks/deploy-untracked-files [#ref [:biff.tasks/css-output] "config.env"
                                      "target/classes/com/yakread/AverageRating.class"]
  :biff.tasks/generate-assets-fn com.yakread/generate-assets!
+ ;; Used by the `deploy` task in dev/tasks.clj: git-pushes to
+ ;; <deployment-name>@<deploy-host>:/home/<deployment-name>/repo, uploads the
+ ;; untracked files ([src dest] pairs), then restarts the <deployment-name>
+ ;; systemd service.
+ :yakread.deploy/deployment-name "yakread"
+ :yakread.deploy/deploy-host #or [#biff/env DEPLOY_HOST "yakread.com"]
+ :yakread.deploy/untracked-files [[#ref [:biff.tasks/css-output] #ref [:biff.tasks/css-output]]
+                                  ["target/classes/com/yakread/AverageRating.class"
+                                   "target/classes/com/yakread/AverageRating.class"]
+                                  ["config.prod.env" "config.env"]]
  :biff.tasks/main-ns com.yakread
  :biff.tasks/on-soft-deploy "\"(com.yakread/on-save @com.yakread/system)\""
  :biff.tasks/server #biff/env SERVER

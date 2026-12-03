@@ -3,6 +3,7 @@
 /bin/tailwindcss
 /config.edn
 /config.env
+/config.prod.env
 /secrets.env
 /config.sh
 /storage/
