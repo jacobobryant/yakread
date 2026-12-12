@@ -39,6 +39,7 @@
  :biff.sqlite/litestream-endpoint     #biff/env LITESTREAM_ENDPOINT
  :biff.sqlite/litestream-access-key-id     #biff/env LITESTREAM_ACCESS_KEY_ID
  :biff.sqlite/litestream-secret-access-key #biff/secret LITESTREAM_SECRET_ACCESS_KEY
+ :biff.sqlite/litestream-path        #or [#biff/env LITESTREAM_PATH "yakread"]
 
  :mailersend/api-key  #profile {:prod #biff/secret MAILERSEND_API_KEY}
  :mailersend/from     #biff/env MAILERSEND_FROM
