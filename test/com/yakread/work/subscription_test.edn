@@ -1,0 +1,334 @@
+{:require
+ [[com.yakread.lib.test :as t]
+  [clojure.data.generators :as gen]
+  [clojure.java.io :as io]
+  [com.yakread.work.subscription :refer :all]
+  [clj-http.client :as http]
+  [clojure.string :as str]],
+ :fixtures
+ {biffweb-com-feed
+  (->
+   (http/get "https://biffweb.com/feed.xml")
+   (dissoc :http-client)
+   (update :headers update-keys str/lower-case))},
+ :tests
+ [{:doc "active-users",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:user
+      [{:user/id (t/uuid 1), :user/joined-at (t/instant 2000)}
+       {:user/id (t/uuid 2), :user/joined-at (t/instant 2001)}],
+      :user-item
+      [{:user-item/id (t/uuid 11),
+        :user-item/viewed-at (t/instant 2000),
+        :user-item/user-id (t/uuid 3)}
+       {:user-item/id (t/uuid 12),
+        :user-item/viewed-at (t/instant 2001),
+        :user-item/user-id (t/uuid 4)}],
+      :ad
+      [{:ad/id (t/uuid 21),
+        :ad/updated-at (t/instant 2000),
+        :ad/user-id (t/uuid 5)}
+       {:ad/id (t/uuid 22),
+        :ad/updated-at (t/instant 2001),
+        :ad/user-id (t/uuid 6)}],
+      :ad-click
+      [{:ad-click/id (t/uuid 31),
+        :ad-click/created-at (t/instant 2000),
+        :ad-click/user-id (t/uuid 7)}
+       {:ad-click/id (t/uuid 32),
+        :ad-click/created-at (t/instant 2001),
+        :ad-click/user-id (t/uuid 8)}]}]
+    (active-user-ids (:biff/query ctx) (t/zdt 2001 3))),
+   :result []}
+  _
+  {:doc "sync-all-feeds! skip feeds synced in the past 12 hours",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:user [{:user/id (t/uuid 1), :user/joined-at (t/instant 2020)}],
+      :sub
+      [{:sub/id (t/uuid 11),
+        :sub/user-id (t/uuid 1),
+        :sub/feed-id (t/uuid 51)}
+       {:sub/id (t/uuid 12),
+        :sub/user-id (t/uuid 1),
+        :sub/feed-id (t/uuid 52)}
+       {:sub/id (t/uuid 13),
+        :sub/user-id (t/uuid 1),
+        :sub/feed-id (t/uuid 53)}],
+      :feed
+      [{:feed/id (t/uuid 51), :feed/url "url1"}
+       {:feed/id (t/uuid 52),
+        :feed/url "url2",
+        :feed/synced-at (t/instant 2020)}
+       {:feed/id (t/uuid 53),
+        :feed/url "url3",
+        :feed/synced-at (t/instant 2019 12 31)}]}]
+    (sync-all-feeds!
+     (merge
+      ctx
+      {:biff/now (t/zdt 2020),
+       :yakread.work.sync-all-feeds/enabled true,
+       :biff/queues
+       {:work.subscription/sync-feed
+        (java.util.concurrent.ConcurrentLinkedQueue.)}})
+     :start)),
+   :result {:biff.fx/queue {:jobs ()}}}
+  _
+  {:doc "sync-feed! start without metadata",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:feed
+      [{:feed/id (t/uuid 1), :feed/url "url1"}
+       {:feed/id (t/uuid 2),
+        :feed/url "url2",
+        :feed/etag "abc123",
+        :feed/last-modified "2000",
+        :feed/failed-syncs 2}]}]
+    (let
+     [start
+      (fn
+       [feed-id]
+       (sync-feed!
+        (merge
+         ctx
+         {:biff/base-url "https://example.com",
+          :biff/job {:feed/id feed-id}})
+        :start))]
+     {:without-metadata (start (t/uuid 1)),
+      :with-metadata (start (t/uuid 2))})),
+   :result
+   {:without-metadata
+    {:biff.fx/next :parse,
+     :biff.fx/http
+     {:method :get,
+      :url "url1",
+      :headers {"User-Agent" "https://example.com"},
+      :socket-timeout 5000,
+      :connection-timeout 5000,
+      :throw-exceptions false,
+      :as :stream},
+     :feed/failed-syncs nil},
+    :with-metadata
+    {:biff.fx/next :parse,
+     :biff.fx/http
+     {:method :get,
+      :url "url2",
+      :headers {"User-Agent" "https://example.com"},
+      :socket-timeout 5000,
+      :connection-timeout 5000,
+      :throw-exceptions false,
+      :as :stream},
+     :feed/failed-syncs 2}}}
+  _
+  {:doc "sync-feed! :parse",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:item
+      [{:item/id (t/uuid 1),
+        :item/feed-id (t/uuid 100),
+        :item/title "Speeding up page loads with secondary indexes"}
+       {:item/id (t/uuid 2),
+        :item/feed-id (t/uuid 100),
+        :item/feed-guid "https://biffweb.com/p/removing-effects/"}]}]
+    (t/truncate
+     (sync-feed!
+      (merge
+       ctx
+       {:biff/job {:feed/id (t/uuid 100)},
+        :biff.fx/http
+        (update
+         biffweb-com-feed
+         :body
+         (fn [body] (io/input-stream (.getBytes body)))),
+        :biff/now (t/instant 2000),
+        :feed/failed-syncs 2})
+      :parse))),
+   :result
+   [{:biff.fx/sqlite
+     [{:update :feed,
+       :set
+       {:feed/synced-at #time/instant "2000-01-01T00:00:00Z",
+        :feed/failed-syncs 0,
+        :feed/title "Biff"},
+       :where
+       [:= :feed/id #uuid "01000000-0000-0000-0000-000000000100"]}]}
+    {:biff.fx/s3
+     [{:config-ns yakread.s3.content,
+       :method "PUT",
+       :key "a32dc9f6-4f1d-f03a-8ce9-70b71df42503",
+       :body "<p>I've been working on/preparing for migrating B…",
+       :headers {"x-amz-acl" "private", "content-type" "text/html"}}
+      {:config-ns yakread.s3.content,
+       :method "PUT",
+       :key "629bc222-9cef-e94d-fc1e-932efb9a0f58",
+       :body "<p>I've recently finished a year-long rewrite of …",
+       :headers {"x-amz-acl" "private", "content-type" "text/html"}}
+      {:config-ns yakread.s3.content,
+       :method "PUT",
+       :key "4663620f-501c-9270-20ff-67585e33a8f6",
+       :body "<p>I've <a href=\"https://biffweb.com/p/structurin…",
+       :headers {"x-amz-acl" "private", "content-type" "text/html"}}
+      {:config-ns yakread.s3.content,
+       :method "PUT",
+       :key "8bf72308-025c-8f5f-f6e8-9c42901d787a",
+       :body "<p>Merry solstice. After about a year, I'm roughl…",
+       :headers {"x-amz-acl" "private", "content-type" "text/html"}}
+      {:config-ns yakread.s3.content,
+       :method "PUT",
+       :key "6929f09b-03d2-42ca-c6bc-66e4fa08de96",
+       :body "<!-- email\n\nMy Biff work over the past six months…",
+       :headers {"x-amz-acl" "private", "content-type" "text/html"}}
+      {:config-ns yakread.s3.content,
+       :method "PUT",
+       :key "fa83d907-4e8f-1ba9-b8ec-6571abcba715",
+       :body "<p><a href=\"https://biffweb.com/p/indexes-2/\">Las…",
+       :headers {"x-amz-acl" "private", "content-type" "text/html"}}]}
+    {:biff.fx/sqlite
+     [{:insert-into :item,
+       :values
+       [{:item/excerpt
+         "I've been working on/preparing for migrating Biff…",
+         :item/id #uuid "bb20b45f-d4d9-5138-3d93-cb799b3970be",
+         :item/published-at #time/instant "2025-11-09T11:00:00Z",
+         :item/paywalled false,
+         :item/url "https://biffweb.com/p/xtdb2-prerelease/",
+         :item/length 2020,
+         :item/content-key
+         #uuid "a32dc9f6-4f1d-f03a-8ce9-70b71df42503",
+         :item/lang "en",
+         :item/feed-guid "https://biffweb.com/p/xtdb2-prerelease/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title "Biff support for XTDB v2 is in pre-release",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}
+        {:item/excerpt
+         "I've recently finished a year-long rewrite of the…",
+         :item/id #uuid "98f8ba3d-c812-a76d-554d-cd2b40b5f04b",
+         :item/published-at #time/instant "2025-09-06T12:30:00Z",
+         :item/paywalled false,
+         :item/url "https://biffweb.com/p/yakread-relaunch/",
+         :item/length 7951,
+         :item/content-key
+         #uuid "629bc222-9cef-e94d-fc1e-932efb9a0f58",
+         :item/lang "en",
+         :item/feed-guid "https://biffweb.com/p/yakread-relaunch/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title "Relaunching Yakread: an algorithmic reading app",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}
+        {:item/excerpt
+         "I've previously written about my latest approach …",
+         :item/id #uuid "e1121b08-05e8-b107-f0f5-b4f22d0cd0f1",
+         :item/published-at #time/instant "2025-07-19T10:45:00Z",
+         :item/paywalled false,
+         :item/url "https://biffweb.com/p/edn-tests/",
+         :item/length 5495,
+         :item/content-key
+         #uuid "4663620f-501c-9270-20ff-67585e33a8f6",
+         :item/lang "en",
+         :item/feed-guid "https://biffweb.com/p/edn-tests/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title "Writing your tests in EDN files",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}
+        {:item/excerpt
+         "Merry solstice. After about a year, I'm roughly 8…",
+         :item/id #uuid "2587af97-b486-5538-05f2-ef1f005ae0b4",
+         :item/published-at #time/instant "2025-06-20T19:36:00Z",
+         :item/paywalled false,
+         :item/url "https://biffweb.com/p/edn-html-forms/",
+         :item/length 4401,
+         :item/content-key
+         #uuid "8bf72308-025c-8f5f-f6e8-9c42901d787a",
+         :item/lang "en",
+         :item/feed-guid "https://biffweb.com/p/edn-html-forms/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title "EDN-infused plain html forms",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}
+        {:item/excerpt
+         "I've been making some progress on rewriting Yakre…",
+         :item/id #uuid "1abfe6cb-40bc-f2e7-a009-97a449310e6c",
+         :item/published-at #time/instant "2025-01-28T20:15:00Z",
+         :item/paywalled false,
+         :item/url
+         "https://biffweb.com/p/structuring-large-codebases/",
+         :item/length 9136,
+         :item/content-key
+         #uuid "6929f09b-03d2-42ca-c6bc-66e4fa08de96",
+         :item/lang "en",
+         :item/feed-guid
+         "https://biffweb.com/p/structuring-large-codebases/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title "Structuring large Clojure codebases with Biff",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}
+        {:item/excerpt
+         "An explanation of how I'm using Pathom to keep Ya…",
+         :item/id #uuid "fda00200-b030-232e-7cbb-4a95de203044",
+         :item/published-at #time/instant "2024-12-21T13:30:00Z",
+         :item/paywalled false,
+         :item/url "https://biffweb.com/p/yakread-pathom/",
+         :item/length 116,
+         :item/content
+         "<div style=\"padding:56.25% 0 0 0;position:relativ…",
+         :item/lang "en",
+         :item/feed-guid "https://biffweb.com/p/yakread-pathom/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title "Yakread + Pathom [video]",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}
+        {:item/excerpt
+         "I've started open-sourcing Yakread. I'm going to …",
+         :item/id #uuid "bf09ad1b-fb1f-38d6-bbaf-da9391edc490",
+         :item/published-at #time/instant "2024-12-07T10:30:00Z",
+         :item/paywalled false,
+         :item/url "https://biffweb.com/p/yakread-schema/",
+         :item/length 283,
+         :item/content
+         "<div style=\"padding:56.25% 0 0 0;position:relativ…",
+         :item/lang "en",
+         :item/feed-guid "https://biffweb.com/p/yakread-schema/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title "Yakread schema [video]",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}
+        {:item/excerpt
+         "Last time on Biff: The Newsletter: I've just bare…",
+         :item/id #uuid "2249e190-8bcf-01f3-1543-93cf2f9d04a6",
+         :item/published-at #time/instant "2024-10-05T19:15:00Z",
+         :item/paywalled false,
+         :item/url "https://biffweb.com/p/rocksdb-indexes-yakread/",
+         :item/length 3162,
+         :item/content-key
+         #uuid "fa83d907-4e8f-1ba9-b8ec-6571abcba715",
+         :item/lang "en",
+         :item/feed-guid
+         "https://biffweb.com/p/rocksdb-indexes-yakread/",
+         :item/record-type [:lift :item.record-type/feed],
+         :item/feed-id #uuid "01000000-0000-0000-0000-000000000100",
+         :item/author-name "Jacob O'Bryant",
+         :item/title
+         "RocksDB indexes are done, open-sourcing Yakread n…",
+         :item/author-url "https://obryant.dev",
+         :item/ingested-at #time/instant "2000-01-01T00:00:00Z"}]}]}]}
+  _]}

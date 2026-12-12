@@ -1,0 +1,97 @@
+name: "Copilot Setup Steps"
+
+# Automatically run the setup steps when they are changed to allow for easy validation, and
+# allow manual testing through the repository's "Actions" tab
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+jobs:
+  # The job MUST be called `copilot-setup-steps` or it will not be picked up by Copilot.
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+
+    # Set the permissions to the lowest permissions possible needed for your steps.
+    # Copilot will be given its own token for its operations.
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Clojure CLI
+        uses: DeLaGuardo/setup-clojure@12.5
+        with:
+          cli: 'latest'
+
+      - name: Cache Clojure dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+            ~/.clojure/.cpcache
+          key: ${{ runner.os }}-clojure-${{ hashFiles('**/deps.edn') }}
+          restore-keys: |
+            ${{ runner.os }}-clojure-
+
+      - name: Download dependencies
+        run: clojure -P -M:run
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install npm dependencies
+        run: npm install
+
+      - name: Install cloud function dependencies
+        run: cd cloud-fns/packages/yakread/readability && npm install
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Download vendored JS dependencies
+        run: ./download-vendor-deps.sh
+
+      - name: Install and start MinIO
+        run: ./setup-minio.sh
+
+      - name: Install sqlite3def
+        run: ./setup-sqlite3def.sh
+
+      - name: Install Babashka
+        run: |
+          curl -sLO https://raw.githubusercontent.com/babashka/babashka/master/install
+          chmod +x install
+          sudo ./install
+          rm install
+
+      - name: Install bbin and clojure-mcp-light tools
+        run: |
+          curl -o- -L https://raw.githubusercontent.com/babashka/bbin/v0.2.4/bbin > /usr/local/bin/bbin
+          chmod +x /usr/local/bin/bbin
+          # Pre-download Clojure tools for babashka deps (avoids SSL issues in some environments)
+          BB_CLJ_VERSION=$(bb -e '(System/getProperty "babashka.deps.clojure.tools.version")' 2>/dev/null || echo "1.12.4.1597")
+          TOOLS_DIR="$HOME/.deps.clj/${BB_CLJ_VERSION}/ClojureTools"
+          if [ ! -f "${TOOLS_DIR}/clojure-tools-${BB_CLJ_VERSION}.jar" ]; then
+            mkdir -p "${TOOLS_DIR}"
+            curl -L -o "${TOOLS_DIR}/clojure-tools.zip" \
+              "https://github.com/clojure/brew-install/releases/download/${BB_CLJ_VERSION}/clojure-tools.zip"
+            cd "${TOOLS_DIR}" && unzip -o clojure-tools.zip && mv ClojureTools/* . 2>/dev/null; true
+          fi
+          bbin install https://github.com/bhauman/clojure-mcp-light.git --tag v0.2.1 --as clj-paren-repair --main-opts '["-m" "clojure-mcp-light.paren-repair"]'
+          bbin install https://github.com/bhauman/clojure-mcp-light.git --tag v0.2.1 --as clj-nrepl-eval --main-opts '["-m" "clojure-mcp-light.nrepl-eval"]'

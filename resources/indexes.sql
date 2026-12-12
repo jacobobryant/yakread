@@ -1,0 +1,17 @@
+CREATE INDEX idx_user_email ON user(email);
+CREATE INDEX idx_user_item_user_id ON user_item(user_id);
+CREATE INDEX idx_sub_user_id ON sub(user_id);
+CREATE INDEX idx_sub_feed_id ON sub(feed_id);
+CREATE INDEX idx_item_feed_id ON item(feed_id);
+CREATE INDEX idx_item_email_sub_id ON item(email_sub_id);
+CREATE INDEX idx_user_item_item_id ON user_item(item_id);
+CREATE INDEX idx_user_email_username ON user(email_username);
+CREATE INDEX idx_user_customer_id ON user(customer_id);
+CREATE INDEX idx_item_url ON item(url);
+CREATE INDEX idx_item_ingested_at ON item(ingested_at);
+CREATE INDEX idx_item_record_type ON item(record_type);
+CREATE INDEX idx_item_direct_candidate_status ON item(direct_candidate_status);
+CREATE INDEX idx_digest_user_id ON digest(user_id);
+CREATE INDEX idx_ad_credit_ad_id ON ad_credit(ad_id);
+CREATE INDEX idx_redirect_url ON redirect(url);
+CREATE INDEX idx_redirect_item_id ON redirect(item_id);

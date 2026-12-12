@@ -6,6 +6,10 @@
   [{:id :dashboard :route 'com.yakread.app.admin.dashboard/page-route :label "Dashboard"}
    {:id :advertise :route 'com.yakread.app.admin.advertise/page-route :label "Ads"}
    {:id :screen-discover :route 'com.yakread.app.admin.discover/page-route :label "Screen discover"}
+   {:id :email-test :route 'com.yakread.app.admin.email-test/page-route :label "Email test"}
+   {:id :rss-test :route 'com.yakread.app.admin.rss-test/page-route :label "RSS test"}
+   {:id :digest-trigger :route 'com.yakread.app.admin.digest-trigger/page-route :label "Digest trigger"}
+   {:id :impersonate :route 'com.yakread.app.admin.impersonate/page-route :label "Impersonate"}
    {:id :monitor :route 'com.yakread.app.admin.monitor/page-route :target "_blank" :label "Monitor"}])
 
 (defn navbar [active]

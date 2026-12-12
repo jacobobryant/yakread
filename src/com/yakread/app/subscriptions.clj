@@ -2,92 +2,96 @@
   (:require
    [cheshire.core :as cheshire]
    [clojure.string :as str]
+   [com.biffweb :as biff]
    [com.wsscode.pathom3.connect.operation :as pco :refer [? defresolver]]
+   [com.yakread.lib.fx :as fx]
    [com.yakread.lib.middleware :as lib.mid]
-   [com.yakread.lib.pipeline :as lib.pipe]
-   [com.yakread.lib.route :as lib.route :refer [defget defpost-pathom href]]
+   [com.yakread.lib.route :as lib.route :refer [href]]
    [com.yakread.lib.ui :as ui]
-   [com.yakread.routes :as routes]
-   [xtdb.api :as xt]))
+   [com.yakread.routes :as routes]))
 
-(defpost-pathom unsubscribe
+(declare page-route)
+
+(fx/defroute-pathom unsubscribe
   [{:params/sub [:sub/id
-                 :sub/doc-type
+                 :sub/record-type
                  {(? :sub/latest-item)
                   [:item/id
-                   (? :item.email/list-unsubscribe)
-                   (? :item.email/list-unsubscribe-post)]}]}
+                   (? :item/email-list-unsubscribe)
+                   (? :item/email-list-unsubscribe-post)]}]}
    (? :params/redirect-url)]
-  (fn [_ {{:sub/keys [id doc-type latest-item] :as sub} :params/sub
+
+  :post
+  (fn [{:keys [biff/now]} {{:sub/keys [id record-type latest-item] :as sub} :params/sub
           :keys [params/redirect-url]}]
     (let [base {:status 204
-                :headers {"HX-Location" (or redirect-url (href routes/subs-page))}
-                :biff.pipe/next [:biff.pipe/tx]
-                :biff.pipe.tx/retry false}]
-      (case doc-type
-        :sub/feed
+                :headers {"HX-Location" (or redirect-url (href routes/subs-page))}}]
+      (case record-type
+        :sub.record-type/feed
         (merge base
-               {:biff.pipe.tx/input [[::xt/delete id]]})
+               {:biff.fx/sqlite [{:delete-from :mv-sub :where [:= :mv-sub/sub-id id]}
+                                  {:delete-from :sub :where [:= :sub/id id]}]})
 
-        :sub/email
-        (let [{:item.email/keys [list-unsubscribe list-unsubscribe-post]} latest-item
-              url (second (re-find #"<(http[^>]+)>" (or list-unsubscribe "")))
-              email (second (re-find #"<mailto:([^>]+)>" (or list-unsubscribe "")))]
-          (merge-with into
+        :sub.record-type/email
+        (let [{:item/keys [email-list-unsubscribe email-list-unsubscribe-post]} latest-item
+              url (second (re-find #"<(http[^>]+)>" (or email-list-unsubscribe "")))
+              email (second (re-find #"<mailto:([^>]+)>" (or email-list-unsubscribe "")))]
+          (merge-with merge
                       base
-                      {:biff.pipe.tx/input [{:db/doc-type :sub/email
-                                             :db/op :update
-                                             :xt/id id
-                                             :sub.email/unsubscribed-at :db/now}]}
+                      {:biff.fx/sqlite [{:update :sub
+                                         :set {:sub/email-unsubscribed-at now}
+                                         :where [:= :sub/id id]}]}
                       (cond
-                        (and url (= (some-> list-unsubscribe-post str/lower-case)
+                        (and url (= (some-> email-list-unsubscribe-post str/lower-case)
                                     "list-unsubscribe=one-click"))
-                        {:biff.pipe/next [:biff.pipe/http]
-                         :biff.pipe.http/input {:url url :method :post}
-                         :biff.pipe/catch :biff.pipe/http}
+                        {:biff.fx/http {:url url :method :post :throw-exceptions false}}
 
                         email
-                        {:biff.pipe/next [:biff.pipe/email]
-                         :biff.pipe.email/input {:to email :subject "unsubscribe"}}
+                        {:biff.fx/email {:to [{:email email}]
+                                         :subject "unsubscribe"
+                                         :text "unsubscribe"}}
 
                         url
                         {:headers {"HX-Trigger" (cheshire/generate-string {:yak/open-new-tab url})}})))))))
 
-(defpost-pathom toggle-pin
+(fx/defroute-pathom toggle-pin
   [{:params/sub [:sub/id
-                 :sub/doc-type
+                 :sub/record-type
                  (? :sub/pinned-at)]}]
-  (fn [_ {{:sub/keys [id pinned-at doc-type]}
-          :params/sub}]
-    {:biff.pipe/next             [:biff.pipe/tx (lib.pipe/render `page-content-route)]
-     :biff.pipe.tx/input         [{:db/doc-type   doc-type
-                                   :db/op         :update
-                                   :xt/id         id
-                                   :sub/pinned-at (if pinned-at
-                                                    :db/dissoc
-                                                    :db/now)}]}))
 
-(defpost-pathom resubscribe
+  :post
+  (fn [{:keys [biff/now params]} {{:sub/keys [id pinned-at record-type]}
+          :params/sub}]
+    {:biff.fx/sqlite [{:update :sub
+                       :set {:sub/pinned-at (when-not pinned-at now)}
+                       :where [:= :sub/id id]}]
+     :biff.fx/render {:route-sym `page-content-route
+                      :request-method :get
+                      :params (select-keys params [:tab])}
+     :biff.fx/next :return})
+
+  :return
+  (fn [{:keys [biff.fx/render]} _]
+    render))
+
+
+(fx/defroute-pathom resubscribe
   [{:params.checked/subscriptions
     [:sub/id]}]
+
+  :post
   (fn [_ {:keys [params.checked/subscriptions]}]
-    {:biff.pipe/next [:biff.pipe/tx]
-     :biff.pipe.tx/input (for [{:sub/keys [id]} subscriptions]
-                           {:db/doc-type :sub/email
-                            :db/op :update
-                            :xt/id id
-                            :sub.email/unsubscribed-at :db/dissoc})
+    {:biff.fx/sqlite [{:update :sub
+                       :set {:sub/email-unsubscribed-at nil}
+                       :where [:in :sub/id (mapv :sub/id subscriptions)]}]
      :status 204
      :headers {"HX-Redirect" (href `unsubs-page)}}))
 
-(defresolver sub-card [{:sub/keys [id title unread published-at pinned-at]
-                        :keys [sub.feed/feed sub.email/from]}]
+(defresolver sub-card [{:sub/keys [id title unread pinned-at record-type]}]
   #::pco{:input [:sub/id
                  :sub/title
                  :sub/unread
-                 {(? :sub.feed/feed) [:feed/url]}
-                 (? :sub.email/from)
-                 (? :sub/published-at)
+                 :sub/record-type
                  (? :sub/pinned-at)]}
   {:sub.view/card
    [:.relative
@@ -119,9 +123,9 @@
      [:.text-neut-600.mr-6 unread " unread posts"
       ui/interpunct
       [:span.underline
-       (cond
-         feed "rss"
-         from "email")]]]]})
+       (case record-type
+         :sub.record-type/feed "rss"
+         :sub.record-type/email "email")]]]]})
 
 (defn- empty-state []
   (ui/empty-page-state {:icons ["envelope-regular-sharp"
@@ -132,13 +136,15 @@
                         :btn-label "Add subscriptions"
                         :btn-href (href routes/add-sub-page)}))
 
-(defget unsubs-page "/subscriptions/unsubscribed"
+(fx/defroute-pathom unsubs-page "/subscriptions/unsubscribed"
   [:app.shell/app-shell
    {:session/user
     [{:user/unsubscribed
       [:sub/id
        :sub/title
-       :sub.email/unsubscribed-at]}]}]
+       :sub/email-unsubscribed-at]}]}]
+
+  :get
   (fn [_ {:keys [app.shell/app-shell]
           {:user/keys [unsubscribed]} :session/user}]
     (app-shell
@@ -152,21 +158,31 @@
                    "These newsletters are hidden from your subscriptions list. Even if you move a
                     newsletter back to your subscriptions, you won't receive new posts unless you
                     re-subscribe on the newsletter's website.")
-       (for [{:sub/keys [id title]} (sort-by :sub.email/unsubscribed-at #(compare %2 %1) unsubscribed)]
+       (for [{:sub/keys [id title]} (sort-by :sub/email-unsubscribed-at #(compare %2 %1) unsubscribed)]
          (ui/checkbox {:name (str "subs[" id "]") :ui/label title}))
        (ui/button {:type "submit"} "Move to subscriptions")]))))
 
-(defget page-content-route "/subscriptions/content"
+(fx/defroute-pathom page-content-route "/subscriptions/content"
   [{:session/user
     [{:user/subscriptions [:sub/id
                            :sub.view/card
                            (? :sub/published-at)
                            (? :sub/pinned-at)]}
      {:user/unsubscribed [:sub/id]}]}]
+
+  :get
   (fn [{:keys [params]} {{:user/keys [subscriptions unsubscribed]} :session/user}]
     (let [{pinned-subs true unpinned-subs false} (group-by (comp some? :sub/pinned-at) subscriptions)
           show-tabs (every? not-empty [pinned-subs unpinned-subs])
-          active-tab (if (= (:tab params) "unpinned") :unpinned :pinned)]
+          active-tab (cond
+                       (= (:tab params) "unpinned") :unpinned
+                       (= (:tab params) "pinned") :pinned
+                       (not-empty pinned-subs) :pinned
+                       :else :all)
+          visible-subs (case active-tab
+                         :pinned pinned-subs
+                         :unpinned unpinned-subs
+                         :all subscriptions)]
       [:.h-full {:id (ui/dom-id ::content)}
        (ui/page-header {:title    "Subscriptions"
                         :add-href (href routes/add-sub-page)
@@ -184,29 +200,21 @@
           (when show-tabs
             [:.flex.gap-4.mb-6.max-sm:mx-4
              (ui/pill {:ui/label "Pinned"
-                       :class '[pinned-tab]
-                       :data-active (str (= active-tab :pinned))
-                       :_ (str "on click set @data-active of .unpinned-tab to 'false' "
-                               "then set @data-active of .pinned-tab to 'true'")})
-             (ui/pill {:class '[unpinned-tab]
-                       :ui/label "Unpinned"
-                       :data-active (str (= active-tab :unpinned))
-                       :_ (str "on click set @data-active of .pinned-tab to 'false' "
-                               "then set @data-active of .unpinned-tab to 'true'")})])
-          (for [[tab subscriptions] [[:pinned pinned-subs]
-                                     [:unpinned unpinned-subs]]
-                :when (not-empty subscriptions)]
-            (ui/card-grid
-             {:ui/cols 5
-              :class [(if (= tab :pinned) "pinned-tab" "unpinned-tab")
-                      "data-[active=false]:hidden"]
-              :data-active (str (or (not show-tabs) (= tab active-tab)))}
-             (->> subscriptions
-                  (sort-by :sub/published-at #(compare %2 %1))
-                  (mapv :sub.view/card))))])])))
+                       :href (href page-route {:tab "pinned"})
+                       :data-active (str (= active-tab :pinned))})
+             (ui/pill {:ui/label "Unpinned"
+                       :href (href page-route {:tab "unpinned"})
+                       :data-active (str (= active-tab :unpinned))})])
+          (ui/card-grid
+           {:ui/cols 5}
+           (->> visible-subs
+                (sort-by :sub/published-at #(compare %2 %1))
+                (mapv :sub.view/card)))])])))
 
-(defget page-route "/subscriptions"
+(fx/defroute-pathom page-route "/subscriptions"
   [:app.shell/app-shell (? :user/current)]
+
+  :get
   (fn [{:keys [params]} {:keys [app.shell/app-shell] user :user/current}]
     (app-shell
      {:wide true}

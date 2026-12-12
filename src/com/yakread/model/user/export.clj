@@ -1,9 +1,8 @@
 (ns com.yakread.model.user.export 
   (:require
-   [com.biffweb :refer [q]]
+   [clojure.data.csv :as csv]
    [com.wsscode.pathom3.connect.operation :as pco :refer [defresolver]]
-   [rum.core :as rum]
-   [clojure.data.csv :as csv]))
+   [rum.core :as rum]))
 
 (defn- generate-opml [urls]
   (str
@@ -15,17 +14,14 @@
            (for [url urls]
              [:<> "    " [:outline {:type "rss" :xmlUrl url}] "\n"])]])))
 
-(defresolver feed-subs [{:keys [biff/db]} {:keys [user/id]}]
+(defresolver feed-subs [{:biff/keys [query]} {:keys [user/id]}]
   {::pco/input [:user/id]}
   {:user.export/feed-subs
-   (->> (q db
-           '{:find url
-             :in [user]
-             :limit 10
-             :where [[sub :sub/user user]
-                     [sub :sub.feed/feed feed]
-                     [feed :feed/url url]]}
-           id)
+   (->> (query {:select :feed/url
+                :from :sub
+                :join [:feed [:= :sub/feed-id :feed/id]]
+                :where [:= :sub/user-id id]})
+        (mapv :feed/url)
         sort
         generate-opml)})
 
@@ -34,26 +30,20 @@
    op-name
    {::pco/input [:user/id]
     ::pco/output [output-key]}
-   (fn [{:keys [biff/db]} {:keys [user/id]}]
+   (fn [{:biff/keys [query]} {:keys [user/id]}]
      {output-key
-      (let [rows (->> (q db
-                         {:find (list 'pull
-                                      'usit
-                                      [query-key
+      (let [rows (->> (query {:select [query-key
                                        :user-item/viewed-at
-                                       {:user-item/item
-                                        [:item/url
-                                         :item/title
-                                         :item/author-name]}])
-                           :in '[user]
-                           :timeout 999999
-                           :where [['usit :user-item/user 'user]
-                                   ['usit query-key]]}
-                         id)
+                                       :item/url :item/title :item/author-name]
+                              :from :user-item
+                              :join [:item [:= :user-item/item-id :item/id]]
+                              :where [:and
+                                      [:= :user-item/user-id id]
+                                      [:is-not query-key nil]]})
                       (sort-by query-key #(compare %2 %1))
-                      (mapv (juxt (comp :item/url :user-item/item)
-                                  (comp :item/title :user-item/item)
-                                  (comp :item/author-name :user-item/item)
+                      (mapv (juxt :item/url
+                                  :item/title
+                                  :item/author-name
                                   query-key
                                   :user-item/viewed-at))
                       (cons ["URL" "Title" "Author" csv-label "Read at"]))]

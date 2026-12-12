@@ -3,6 +3,7 @@
 /bin/tailwindcss
 /config.edn
 /config.env
+/config.prod.env
 /secrets.env
 /config.sh
 /storage/
@@ -21,6 +22,11 @@ timeline.edn
 storage-bak
 resources/emails
 resources/public/vendor
-dev/repl.clj
 export/
-dev/repl.clj
+linux-install.sh
+.biff-migrate-state
+.biff-migrate-state-tx-ops
+test-results/
+playwright-report/
+package-lock.json
+

@@ -1,14 +1,15 @@
 (ns com.yakread.model.ad
   (:require
+   [clojure.set :as set]
    [clojure.string :as str]
-   [com.biffweb :as biff :refer [q]]
+   [com.wsscode.misc.coll :as wss-coll]
    [com.wsscode.pathom3.connect.operation :as pco :refer [? defresolver]]
    [com.yakread.lib.content :as lib.content]
    [com.yakread.lib.core :as lib.core]
-   [com.yakread.lib.pipeline :as lib.pipe :refer [defpipe]]
+   [com.yakread.lib.fx :as fx]
    [com.yakread.routes :as routes]
    [lambdaisland.uri :as uri]
-   [taoensso.tufte :refer [p]]))
+   [tick.core :as tick]))
 
 ;; TODO keep recent-cost updated (or calculate it on the fly if it's fast enough)
 (defresolver effective-bid [{:ad/keys [bid budget recent-cost]}]
@@ -20,10 +21,13 @@
 (defresolver xt-id [{:keys [ad/id]}]
   {:xt/id id})
 
-(defresolver user-ad [{:keys [biff/db]} {:keys [xt/id]}]
-  {::pco/output [{:user/ad [:xt/id]}]}
-  (when-some [ad-id (biff/lookup-id db :ad/user id)]
-    {:user/ad {:xt/id ad-id}}))
+(defresolver user-ad [{:biff/keys [query]} {:keys [user/id]}]
+  {::pco/input [:user/id]
+   ::pco/output [{:user/ad [:ad/id]}]}
+  (when-some [ad (first (query {:select :ad/id
+                                :from :ad
+                                :where [:= :ad/user-id id]}))]
+    {:user/ad ad}))
 
 (defresolver url-with-protocol [{:keys [ad/url]}]
   {:ad/url-with-protocol (lib.content/add-protocol url)})
@@ -67,55 +71,46 @@
                  payment-failed :payment-failed
                  paused :paused
                  (not-empty incomplete-fields) :incomplete
-                 (= approve-state :approved) :running
-                 (= approve-state :rejected) :rejected
-                 (= approve-state :pending) :pending)
+                 (= approve-state :ad.approve-state/approved) :running
+                 (= approve-state :ad.approve-state/rejected) :rejected
+                 (= approve-state :ad.approve-state/pending) :pending)
      :ad/incomplete-fields incomplete-fields}))
 
-(defresolver n-clicks [{:keys [biff/db]} {:keys [ad/id]}]
+(defresolver n-clicks [{:biff/keys [query]} {:keys [ad/id]}]
   {:ad/n-clicks
-   (or (first
-        (q db
-           '{:find (count-distinct user)
-             :in [ad]
-             :where [[click :ad.click/ad ad]
-                     [click :ad.click/user user]]}
-           id))
-       0)})
+   (-> (query {:select [[[:count [:distinct :ad-click/user-id]] :cnt]]
+               :from :ad-click
+               :where [:= :ad-click/ad-id id]})
+       first
+       :cnt)})
 
 (defresolver host [{:keys [ad/url-with-protocol]}]
   {:ad/host (some-> url-with-protocol uri/uri :host str/trim not-empty)})
 
-(defn merge-by [id id->m k xs]
-  (mapv (fn [x]
-          (into x
-                (filter (comp some? val))
-                {k (id->m (get x id))}))
-        xs))
-
-(defresolver last-clicked [{:keys [biff/db]} ads]
-  {::pco/input [:xt/id]
+(defresolver last-clicked [{:biff/keys [query]} ads]
+  {::pco/input [:ad/id]
    ::pco/output [:ad/last-clicked]
    ::pco/batch? true}
-  (let [ad->last-clicked (p :ad->last-charged
-                          (into {} (q db
-                                     '{:find [ad (max t)]
-                                       :in [[ad ...]]
-                                       :where [[click :ad.click/ad ad]
-                                               [click :ad.click/created-at t]]}
-                                     (mapv :xt/id ads))))]
-    (merge-by :xt/id ad->last-clicked :ad/last-clicked ads)))
+  (->> (query {:select [[:ad-click/ad-id :ad/id]
+                        [[:max :ad-click/created-at] :ad-click/created-at]]
+               :from :ad-click
+               :where [:in :ad-click/ad-id (mapv :ad/id ads)]
+               :group-by :ad-click/ad-id})
+       (mapv #(set/rename-keys % {:ad-click/created-at :ad/last-clicked}))
+       (wss-coll/restore-order ads :ad/id)))
 
-(defresolver amount-pending [{:keys [biff/db]} ads]
-  {::pco/input [:xt/id]
+(defresolver amount-pending [{:biff/keys [query]} ads]
+  {::pco/input [:ad/id]
    ::pco/output [:ad/amount-pending]
    ::pco/batch? true}
-  (let [ad->amount-pending (into {} (q db
-                                       '{:find [ad (sum amount)]
-                                         :where [[charge :ad.credit/ad ad]
-                                                 [charge :ad.credit/charge-status :pending]
-                                                 [charge :ad.credit/amount amount]]}))]
-    (merge-by :xt/id ad->amount-pending :ad/amount-pending ads)))
+  (->> (query {:select [[:ad-credit/ad-id :ad/id]
+                        [[:sum :ad-credit/amount] :ad/amount-pending]]
+               :from :ad-credit
+               :where [:and
+                       [:in :ad-credit/ad-id (mapv :ad/id ads)]
+                       [:= :ad-credit/charge-status [:lift :ad-credit.charge-status/pending]]]
+               :group-by :ad-credit/ad-id})
+       (wss-coll/restore-order ads :ad/id)))
 
 (defresolver chargeable [{:keys [biff/now]} {:ad/keys [payment-method
                                                        payment-failed
@@ -138,58 +133,63 @@
          (not payment-failed)
          (not amount-pending)
          last-clicked
-         (not (biff/elapsed? last-clicked now 60 :days))
+         (< (tick/between last-clicked now :days) 60)
          (<= (if paused 50 500) balance)))})
 
-(defpipe get-stripe-status
+(fx/defmachine get-stripe-status
   :start
-  (fn [{:keys [biff/secret biff.pipe.pathom/output]}]
-    (let [{:ad.credit/keys [ad created-at]} output
+  (fn [{:keys [biff/secret biff.fx/pathom]}]
+    (let [{:ad-credit/keys [ad created-at]} pathom
           {:ad/keys [customer-id]} ad]
-      {:biff.pipe/next [(lib.pipe/http :get
-                                       "https://api.stripe.com/v1/payment_intents"
-                                       {:basic-auth [(secret :stripe/api-key) ""]
-                                        :flatten-nested-form-params true
-                                        :as :json
-                                        :query-params {:limit 100
-                                                       :customer customer-id
-                                                       :created {:gt (-> created-at
-                                                                         inst-ms
-                                                                         (quot 1000)
-                                                                         str)}}})
-                        :end]}))
+      {:biff.fx/http {:method :get
+                      :url "https://api.stripe.com/v1/payment_intents"
+                      :basic-auth [(secret :stripe/api-key) ""]
+                      :flatten-nested-form-params true
+                      :as :json
+                      :query-params {:limit 100
+                                     :customer customer-id
+                                     :created {:gt (-> created-at
+                                                       tick/instant
+                                                       inst-ms
+                                                       (quot 1000)
+                                                       str)}}}
+       :biff.fx/next :end}))
 
   :end
-  (fn [{credit :biff.pipe.pathom/output
-        http-output :biff.pipe.http/output}]
+  (fn [{credit :biff.fx/pathom
+        http :biff.fx/http}]
     (when-some [status (some (fn [{:keys [metadata status]}]
-                               (when (= (str (:xt/id credit))
+                               (when (= (str (:ad-credit/id credit))
                                         (:charge_id metadata))
                                  status))
-                             (get-in http-output [:body :data]))]
-      {:ad.credit/stripe-status status})))
+                             (get-in http [:body :data]))]
+      {:ad-credit/stripe-status status})))
 
-(defresolver stripe-status [ctx {:ad.credit/keys [charge-status] :as credit}]
-  {::pco/input [:xt/id
-                {:ad.credit/ad [:ad/customer-id]}
-                :ad.credit/created-at
-                :ad.credit/charge-status]
-   ::pco/output [:ad.credit/stripe-status]}
-  (when (= charge-status :pending)
-    (get-stripe-status (assoc ctx :biff.pipe.pathom/output credit))))
+(defresolver stripe-status [ctx {:ad-credit/keys [charge-status] :as credit}]
+  {::pco/input [:ad-credit/id
+                {:ad-credit/ad [:ad/customer-id]}
+                :ad-credit/created-at
+                :ad-credit/charge-status]
+   ::pco/output [:ad-credit/stripe-status]}
+  (when (= charge-status :ad-credit.charge-status/pending)
+    (get-stripe-status (assoc ctx :biff.fx/pathom credit))))
 
-(defresolver pending-charge [{:keys [biff/db]} {:keys [xt/id]}]
-  {::pco/output [{:ad/pending-charge [:xt/id]}]}
-  (when-some [credit (biff/lookup-id db :ad.credit/ad id :ad.credit/charge-status :pending)]
-    {:ad/pending-charge {:xt/id credit}}))
+(defresolver pending-charge [{:biff/keys [query]} {:keys [ad/id]}]
+  {::pco/input [:ad/id]
+   ::pco/output [{:ad/pending-charge [:ad-credit/id]}]}
+  (when-some [credit (first (query {:select :ad-credit/id
+                                    :from :ad-credit
+                                    :where [:and
+                                            [:= :ad-credit/ad-id id]
+                                            [:= :ad-credit/charge-status [:lift :ad-credit.charge-status/pending]]]}))]
+    {:ad/pending-charge credit}))
 
-(defresolver pending-charges [{:keys [biff/db]} _]
-  {::pco/output [{:admin/pending-charges [:xt/id]}]}
+(defresolver pending-charges [{:biff/keys [query]} _]
+  {::pco/output [{:admin/pending-charges [:ad-credit/id]}]}
   {:admin/pending-charges
-   (vec (q db
-           '{:find [charge]
-             :keys [xt/id]
-             :where [[charge :ad.credit/charge-status :pending]]}))})
+   (query {:select :ad-credit/id
+           :from :ad-credit
+           :where [:= :ad-credit/charge-status [:lift :ad-credit.charge-status/pending]]})})
 
 (def module {:resolvers [ad-id
                          xt-id

@@ -7,12 +7,12 @@
    [com.wsscode.pathom3.error :as p.error]
    [com.yakread.lib.datastar :as lib.d*]
    [com.yakread.lib.form :as lib.form]
-   [com.yakread.lib.route :refer [href]]
+   [com.yakread.lib.route :as lib.route :refer [href]]
    [com.yakread.routes :as routes]
    [ring.util.request :as ring-req]
    [rum.core :as rum]
    [taoensso.tufte :as tufte]
-   [xtdb.api :as xt])
+   #_[xtdb.api :as xt])
   (:import
    [com.stripe.net Webhook]))
 
@@ -61,7 +61,9 @@
          :body (render response)}
 
         (vector? (:body response))
-        (update response :body render)
+        (merge {:status 200
+                :headers {"content-type" "text/html"}}
+               (update response :body render))
 
         :else
         response))))
@@ -95,18 +97,14 @@
   (fn [{:keys [biff/secret headers] :as req}]
     (if (and (= (href routes/stripe-webhook) (:uri req))
              (secret :stripe/webhook-secret))
-      (try
-       (let [body-str (ring-req/body-string req)]
-         (Webhook/constructEvent body-str
-                                 (headers "stripe-signature")
-                                 (secret :stripe/webhook-secret))
-         (handler (assoc req
-                         :body (-> body-str
-                                   (.getBytes "UTF-8")
-                                   (java.io.ByteArrayInputStream.)))))
-       (catch Exception e
-         (log/error e "Error while handling stripe webhook event")
-         {:status 400 :body ""}))
+      (let [body-str (ring-req/body-string req)]
+        (Webhook/constructEvent body-str
+                                (headers "stripe-signature")
+                                (secret :stripe/webhook-secret))
+        (handler (assoc req
+                        :body (-> body-str
+                                  (.getBytes "UTF-8")
+                                  (java.io.ByteArrayInputStream.)))))
       (handler req))))
 
 (defn wrap-monitoring [handler]
@@ -123,12 +121,27 @@
       response)))
 
 (defn wrap-admin [handler]
-  (fn [{:keys [biff/db session] :as ctx}]
-    (if (contains? (:user/roles (xt/entity db (:uid session))) :admin)
+  (fn [{:biff/keys [query] :keys [session] :as ctx}]
+    (let [roles (some-> (first (query {:select [:user/roles]
+                                       :from :user
+                                       :where [:= :user/id (:uid session)]
+                                       :limit 1}))
+                        :user/roles)]
+      (if (contains? roles :admin)
+        (handler ctx)
+        {:status 401
+         :headers {"content-type" "text/html"}
+         :body "<h1>Unauthorized</h1>"}))))
+
+(defn wrap-internal-error [handler]
+  (fn [{:biff.middleware/keys [on-error] :as ctx}]
+    (try
       (handler ctx)
-      {:status 401
-       :headers {"content-type" "text/html"}
-       :body "<h1>Unauthorized</h1>"})))
+      (catch Throwable t
+        (log/error (ex-info "Exception while handling request"
+                            (select-keys ctx [:uri :params :path-params :session])
+                            t))
+        (on-error (assoc ctx :status 500 :ex t))))))
 
 (def default-site-middleware
   [biff/wrap-site-defaults
@@ -137,4 +150,5 @@
    wrap-edn-json-params
    wrap-pathom-error
    lib.d*/wrap-sse-response
-   lib.form/wrap-parse-form])
+   lib.form/wrap-parse-form
+   lib.route/wrap-nippy-params])

@@ -1,17 +1,13 @@
 (ns com.yakread.model.recommend
   (:require
    [clojure.data.generators :as gen]
-   [com.biffweb :as biff :refer [q]]
    [com.rpl.specter :as sp]
    [com.wsscode.pathom3.connect.operation :as pco :refer [? defresolver]]
    [com.yakread.lib.core :as lib.core]
-   [com.yakread.lib.pathom :as lib.pathom]
    [edn-query-language.core :as eql]
-   [com.wsscode.pathom3.interface.eql :as p.eql]
    [lambdaisland.uri :as uri]
-   [xtdb.api :as xt]
-   [clojure.tools.logging :as log]
-   [taoensso.tufte :refer [p]]))
+   [com.wsscode.pathom3.interface.eql :as p.eql]
+   [tick.core :as tick]))
 
 (def n-skipped (some-fn :item/n-skipped :item/n-skipped-with-digests))
 
@@ -89,37 +85,41 @@
 
 (defresolver sub-affinity*
   "Returns the 10 most recent interactions (e.g. viewed, liked, etc) for a given sub."
-  [{:keys [biff/db]} subscriptions]
+  [{:biff/keys [query]} subscriptions]
   {::pco/input [:sub/id
                 :sub/title
-                {:sub/user [:xt/id]}
-                {:sub/items [:xt/id]}]
+                :sub/user-id
+                {:sub/items [:item/id]}]
    ::pco/output [:sub/new
                  :sub/affinity-low*
                  :sub/affinity-high*
                  :sub/n-interactions]
    ::pco/batch? true}
-  (let [q-inputs             (for [{:sub/keys [id user items]} subscriptions
-                                   item items]
-                               [(:xt/id user) id (:xt/id item)])
-        user+sub->skips      (->> (q db
-                                     '{:find [user sub t skip item]
-                                       :in [[[user sub item]]]
-                                       :where [[skip :skip/user user]
-                                               [skip :skip/items item]
-                                               [skip :skip/timeline-created-at t]]}
-                                     q-inputs)
-                                  (lib.core/group-by-to (juxt first second) #(nth % 2)))
-        user+sub->user-items (->> (xt/q db
-                                        '{:find [user sub (pull usit [*])]
-                                          :in [[[user sub item]]]
-                                          :where [[usit :user-item/item item]
-                                                  [usit :user-item/user user]]}
-                                        q-inputs)
-                                  (lib.core/group-by-to (juxt first second) #(nth % 2)))]
-    (mapv (fn [{:sub/keys [id user] :as sub}]
-            (let [user-items   (get user+sub->user-items [(:xt/id user) id])
-                  skips        (get user+sub->skips [(:xt/id user) id])
+  (let [user+sub->skips      (into {}
+                                   (for [{:sub/keys [id user-id items]} subscriptions
+                                         :when (not-empty items)
+                                         :let [rows (query {:select [:reclist/created-at]
+                                                            :from :reclist
+                                                            :join [:skip [:= :skip/reclist-id :reclist/id]]
+                                                            :where [:and
+                                                                    [:= :reclist/user-id user-id]
+                                                                    [:in :skip/item-id (mapv :item/id items)]]})]]
+                                     [[user-id id] (mapv :reclist/created-at rows)]))
+        user+sub->user-items (into {}
+                                   (for [{:sub/keys [id user-id items]} subscriptions
+                                         :when (not-empty items)
+                                         :let [rows (query {:select [:user-item/favorited-at
+                                                                     :user-item/reported-at
+                                                                     :user-item/disliked-at
+                                                                     :user-item/viewed-at]
+                                                            :from :user-item
+                                                            :where [:and
+                                                                    [:= :user-item/user-id user-id]
+                                                                    [:in :user-item/item-id (mapv :item/id items)]]})]]
+                                     [[user-id id] rows]))]
+    (mapv (fn [{:sub/keys [id user-id] :as sub}]
+            (let [user-items   (get user+sub->user-items [user-id id])
+                  skips        (get user+sub->skips [user-id id])
                   interactions (concat (mapv skip->interaction skips)
                                        (keep usit->interaction user-items))
                   scores       (->> interactions
@@ -161,25 +161,25 @@
 
 (defn rank-by-freshness [items]
   (->> items
-       (sort-by (juxt n-skipped (comp - inst-ms :item/ingested-at)))
+       (sort-by (juxt n-skipped (comp - inst-ms tick/instant :item/ingested-at)))
        (rerank 0.1)))
 
 (defresolver unread-subs [{:user/keys [subscriptions]}]
-  {::pco/input [{:user/subscriptions [:xt/id :sub/unread]}]
-   ::pco/output [{:user/unread-subscriptions [:xt/id]}]}
+  {::pco/input [{:user/subscriptions [:sub/id :sub/unread]}]
+   ::pco/output [{:user/unread-subscriptions [:sub/id]}]}
   {:user/unread-subscriptions (filterv #(not= 0 (:sub/unread %)) subscriptions)})
 
 (defresolver selected-subs [{:user/keys [unread-subscriptions]}]
-  {::pco/input [{:user/unread-subscriptions [:xt/id
-                                             :sub/doc-type
-                                             {(? :sub/mv) [(? :mv.sub/affinity-low)
-                                                           (? :mv.sub/affinity-high)]}
+  {::pco/input [{:user/unread-subscriptions [:sub/id
+                                             :sub/record-type
+                                             (? :sub/affinity-low*)
+                                             (? :sub/affinity-high*)
                                              (? :sub/pinned-at)
                                              (? :sub/published-at)]}]
-   ::pco/output [{:user/selected-subs [:xt/id
+   ::pco/output [{:user/selected-subs [:sub/id
                                        :item/rec-type]}]}
-  (let [new? (fn [sub] (and (= (:sub/doc-type sub) :sub/email)
-                            (nil? (get-in sub [:sub/mv :mv.sub/affinity-low]))))
+  (let [new? (fn [sub] (and (= (:sub/record-type sub) :sub.record-type/email)
+                            (nil? (:sub/affinity-low* sub))))
         {new-subs true old-subs false} (group-by new? (gen/shuffle unread-subscriptions))
         ;; We'll always show new subs first e.g. so the user will see any confirmation emails.
         new-subs (sort-by :sub/published-at #(compare %2 %1) new-subs)
@@ -189,8 +189,8 @@
                       (mapv #(assoc % :item/rec-type :item.rec-type/new-subscription)))
         {pinned true unpinned false} (->> (interleave-uniform
                                            ;; Do a mix of explore and exploit
-                                           (sort-by #(get-in % [:sub/mv :mv.sub/affinity-low] 0.0) > old-subs)
-                                           (sort-by #(get-in % [:sub/mv :mv.sub/affinity-high] 1.0) > old-subs))
+                                           (sort-by #(:sub/affinity-low* % 0.0) > old-subs)
+                                           (sort-by #(:sub/affinity-high* % 1.0) > old-subs))
                                           distinct
                                           (map-indexed (fn [i sub]
                                                          (assoc sub ::rank i)))
@@ -252,7 +252,7 @@
                ;; This shouldn't be necessary, but apparently there's a bug in the :sub/unread indexer or
                ;; something.
                :when (< 0 (count unread-items))
-               :let [most-recent (apply max-key (comp inst-ms :item/ingested-at) unread-items)
+               :let [most-recent (apply max-key (comp inst-ms tick/instant :item/ingested-at) unread-items)
                      item (if (= 0 (get most-recent n-skipped-key))
                             most-recent
                             (->> unread-items
@@ -270,10 +270,10 @@
   (sub-recs-resolver
    {:op-name `icymi-sub-recs
     :output-key :user/icymi-sub-recs
-    :extra-input [{:user/digest-sub-items [:xt/id]}]
+    :extra-input [{:user/digest-sub-items [:item/id]}]
     :n-skipped-key :item/n-skipped-with-digests
     :wrap-input (fn [input]
-                  (let [exclude (into #{} (map :xt/id) (:user/digest-sub-items input))]
+                  (let [exclude (into #{} (map :item/id) (:user/digest-sub-items input))]
                     (->> input
                          (sp/setval [:user/selected-subs
                                      sp/ALL
@@ -322,9 +322,9 @@
     :output-key :user/icymi-bookmark-recs
     :n-skipped-key :item/n-skipped-with-digests
     :n-recs n-icymi-recs
-    :extra-input {:user/digest-bookmarks [:xt/id]}
+    :extra-input {:user/digest-bookmarks [:item/id]}
     :wrap-input (fn [{:user/keys [unread-bookmarks digest-bookmarks] :as input}]
-                  (let [exclude (into #{} (map :xt/id) digest-bookmarks)]
+                  (let [exclude (into #{} (map :item/id) digest-bookmarks)]
                     (assoc input :user/unread-bookmarks (into []
                                                               (remove (comp exclude :item/id))
                                                               unread-bookmarks))))}))
@@ -355,71 +355,59 @@
    a-items
    b-items))
 
-(defresolver candidates [{:keys [biff/db
-                                 yakread.model/get-candidates]}
+(defresolver candidates [{:keys [yakread.model/get-candidates]}
                          {user-id :user/id}]
   {::pco/input [(? :user/id)]
-   ::pco/output (vec
-                 (for [k [:user/item-candidates
-                          :user/ad-candidates]]
-                   {k [:xt/id
-                       :candidate/type
-                       :candidate/score
-                       :candidate/last-liked
-                       :candidate/n-skips]}))}
-  (let [{:keys [item ad]} (get-candidates user-id)
-        all-candidates (concat item ad)
-        ;; TODO can we just use :item/n-skipped for this?
-        item-id->n-skips (into {}
-                               (when user-id
-                                 (q db
-                                    '{:find [item (count skip)]
-                                      :in [user [item ...]]
-                                      :where [[skip :skip/user user]
-                                              [skip :skip/items item]]}
-                                    user-id
-                                    (mapv :xt/id all-candidates))))
-        assoc-n-skips #(assoc % :candidate/n-skips (get item-id->n-skips (:xt/id %) 0))]
-    {:user/item-candidates (mapv assoc-n-skips item)
-     :user/ad-candidates (mapv assoc-n-skips ad)}))
+   ::pco/output [{:user/item-candidates [:item/id
+                                         :candidate/type
+                                         :candidate/score
+                                         :candidate/last-liked]}
+                 {:user/ad-candidates [:ad/id
+                                       :candidate/type
+                                       :candidate/score
+                                       :candidate/last-liked]}]}
+  (let [{:keys [item ad]} (get-candidates user-id)]
+    {:user/item-candidates (mapv #(assoc % :item/id (:xt/id %)) item)
+     :user/ad-candidates (mapv #(assoc % :ad/id (:xt/id %)) ad)}))
 
-(defresolver candidate-digest-skips [{:keys [item/n-digest-sends candidate/n-skips]}]
-  {:candidate/n-skips-with-digests (+ n-digest-sends n-skips)})
+(defresolver candidate-digest-skips [{:keys [item/n-digest-sends item/n-skipped]}]
+  {:candidate/n-skips-with-digests (+ n-digest-sends n-skipped)})
 
 (defresolver item-digest-skips [{:keys [item/n-digest-sends item/n-skipped]}]
   {:item/n-skipped-with-digests (+ n-digest-sends n-skipped)})
 
+;; TODO materialize this
+(defresolver read-urls [{:biff/keys [query]} {:keys [user/id]}]
+  {:user/read-urls (into #{}
+                         (keep :item/url)
+                         (query {:select :item/url
+                                 :from :item
+                                 :join [:user-item [:= :item/id :user-item/item-id]]
+                                 :where [:and
+                                         [:= :user-item/user-id id]
+                                         [:is-not [:coalesce
+                                                   :user-item/viewed-at
+                                                   :user-item/skipped-at
+                                                   :user-item/favorited-at
+                                                   :user-item/disliked-at
+                                                   :user-item/reported-at]
+                                          nil]]}))})
+
 (defn discover-recs-resolver [{:keys [op-name output-key n-skips-key n-recs]}]
   (pco/resolver
    op-name
-   {::pco/input [(? :user/id)
-                 {:user/item-candidates [:xt/id
+   {::pco/input [(? :user/read-urls)
+                 {:user/item-candidates [:item/id
                                          :item/url
                                          :candidate/score
                                          :candidate/last-liked
                                          n-skips-key]}]
-    ::pco/output [{output-key [:xt/id
+    ::pco/output [{output-key [:item/id
                                :item/rec-type]}]}
-   (fn [{:keys [biff/db]}
-        {user-id :user/id
-         candidates :user/item-candidates}]
-     (let [;; TODO use an LRU cache probably
-           read? (fn [url]
-                   (boolean
-                    (not-empty
-                     (xt/q db
-                           '{:find [url]
-                             :in [user url]
-                             :where [[usit :user-item/user user]
-                                     [usit :user-item/item item]
-                                     [item :item/url url]
-                                     (or [usit :user-item/viewed-at _]
-                                         [usit :user-item/skipped-at _]
-                                         [usit :user-item/favorited-at _]
-                                         [usit :user-item/disliked-at _]
-                                         [usit :user-item/reported-at _])]}
-                           user-id
-                           url))))
+   (fn [_ {candidates :user/item-candidates
+           :keys [read-urls]}]
+     (let [read? (fn [url]
+                   (contains? read-urls url))
 
            candidates (vec candidates) ; does this matter?
            url->host (into {} (map (juxt :item/url (comp :host uri/uri :item/url))) candidates)
@@ -433,7 +421,7 @@
                                  (gen/rand-nth candidates)
                                  (->> candidates
                                       take-rand
-                                      (sort-by (comp - inst-ms :candidate/last-liked))
+                                      (sort-by (comp - inst-ms tick/instant :candidate/last-liked))
                                       take-rand
                                       gen/shuffle
                                       (sort-by (fn [{n-skips n-skips-key
@@ -448,12 +436,12 @@
                                      (not= (url->host url)
                                            (url->host (:item/url selection))))
                                    candidates))))))]
-    {output-key (mapv #(assoc % :item/rec-type :item.rec-type/discover) recommendations)}))))
+       {output-key (mapv #(assoc % :item/rec-type :item.rec-type/discover) recommendations)}))))
 
 (def discover-recs
   (discover-recs-resolver {:op-name `discover-recs
                            :output-key :user/discover-recs
-                           :n-skips-key :candidate/n-skips
+                           :n-skips-key :item/n-skipped
                            :n-recs n-for-you-recs}))
 
 (def digest-discover-recs
@@ -465,47 +453,45 @@
 (defresolver ad-score [{:keys [candidate/score ad/effective-bid]}]
   {:candidate/ad-score (* (max 0.0001 score) effective-bid)})
 
-(defresolver ad-rec [{:keys [biff/db]}
-                     {:keys [user/premium]
+(defresolver clicked-ads [{:biff/keys [query]} {:keys [user/id]}]
+  {:user/clicked-ads (into #{}
+                           (map :ad-click/ad-id)
+                           (query {:select :ad-click/ad-id
+                                   :from :ad-click
+                                   :where [:= :ad-click/user-id id]}))})
+
+(defresolver ad-rec [{:user/keys [premium clicked-ads]
                       user-id :user/id
                       candidates :user/ad-candidates}]
   {::pco/input [(? :user/id)
                 (? :user/premium)
-                {:user/ad-candidates [:xt/id
-                                      :candidate/n-skips
+                (? :user/clicked-ads)
+                {:user/ad-candidates [:ad/id
+                                      :item/n-skipped
                                       :candidate/ad-score
                                       :ad/effective-bid
                                       :ad/approve-state
                                       (? :ad/paused)
-                                      {:ad/user [:xt/id
-                                                 (? :user/email)]}]}]
-   ::pco/output [{:user/ad-rec [:xt/id
+                                      {:ad/user [:user/id
+                                                    (? :user/email)]}]}]
+   ::pco/output [{:user/ad-rec [:ad/id
                                 :ad/click-cost
                                 :item/rec-type]}]}
   (when-not premium
-    (let [clicked-ads (into #{}
-                            (map first)
-                            (when user-id
-                              (q db
-                                 '{:find [ad]
-                                   :in [user [ad ...]]
-                                   :where [[click :ad.click/user user]
-                                           [click :ad.click/ad ad]]}
-                                 user-id
-                                 (mapv :xt/id candidates))))
-          [first-ad second-ad] (->> candidates
-                                    (remove (fn [{:keys [xt/id] :ad/keys [user paused approve-state]}]
-                                              (or (clicked-ads id)
-                                                  (not= approve-state :approved)
-                                                (= user-id (:xt/id user))
+    (let [[first-ad second-ad] (->> candidates
+                                    (remove (fn [{:ad/keys [id paused approve-state]
+                                                  ad-user :ad/user}]
+                                              (or (contains? clicked-ads id)
+                                                  (not= approve-state :ad.approve-state/approved)
+                                                (= user-id (:user/id ad-user))
                                                 paused
                                                 ;; Apparently when people requested to have their
                                                 ;; accounts removed, I did so without changing their
                                                 ;; ads. So we check here to make sure the ad user's
                                                 ;; account wasn't removed.
-                                                (nil? (:user/email user)))))
+                                                (nil? (:user/email ad-user)))))
                                   gen/shuffle
-                                  (sort-by :candidate/n-skips)
+                                  (sort-by :item/n-skipped)
                                   (take-rand 2)
                                   (sort-by :candidate/ad-score >))
         ;; `click-cost` is the minimum amount that (:ad/bid first-ad) could've been while still
@@ -521,7 +507,7 @@
 
 (defn- take-items [n xs]
   (->> xs
-       (lib.core/distinct-by :xt/id)
+       (lib.core/distinct-by (some-fn :item/id :ad/id))
        (take n)))
 
 
@@ -540,25 +526,26 @@
 
 (defresolver for-you-recs [ctx {:user/keys [id]}]
   #::pco{:input [:user/id]
-         :output [{:user/for-you-recs [:xt/id
+         :output [{:user/for-you-recs [:item/id
+                                       :ad/id
                                        :item/rec-type
                                        :ad/click-cost]}]}
   (let [cache (:com.wsscode.pathom3.connect.runner/resolver-cache* ctx)
-        input (->> [[{(? :user/for-you-sub-recs) [:xt/id
+        input (->> [[{(? :user/for-you-sub-recs) [:item/id
                                                   :item/n-skipped
                                                   :item/rec-type]}]
-                    [{(? :user/for-you-bookmark-recs) [:xt/id
+                    [{(? :user/for-you-bookmark-recs) [:item/id
                                                        :item/n-skipped
                                                        :item/rec-type]}
-                     {:user/discover-recs [:xt/id
+                     {:user/discover-recs [:item/id
                                            :item/rec-type]}
-                     {(? :user/ad-rec) [:xt/id
+                     {(? :user/ad-rec) [:ad/id
                                         :item/rec-type
                                         :ad/click-cost]}]]
                    (pmap (fn [query]
-                           (lib.pathom/process
+                           (p.eql/process
                             (-> (apply dissoc ctx runtime-pathom-keys)
-                                (assoc ::lib.pathom/resolver-cache* cache))
+                                (assoc :com.wsscode.pathom3.connect.runner/resolver-cache* cache))
                             {:user/id id}
                             query)))
                    (apply merge))
@@ -578,13 +565,13 @@
     {:user/for-you-recs recs}))
 
 (defresolver icymi-recs [{:user/keys [icymi-sub-recs icymi-bookmark-recs]}]
-  #::pco{:input [{(? :user/icymi-sub-recs) [:xt/id
+  #::pco{:input [{(? :user/icymi-sub-recs) [:item/id
                                             :item/n-skipped-with-digests
                                             :item/rec-type]}
-                 {(? :user/icymi-bookmark-recs) [:xt/id
+                 {(? :user/icymi-bookmark-recs) [:item/id
                                                  :item/n-skipped-with-digests
                                                  :item/rec-type]}]
-         :output [{:user/icymi-recs [:xt/id
+         :output [{:user/icymi-recs [:item/id
                                      :item/rec-type]}]}
   {:user/icymi-recs (into []
                           (take n-icymi-recs)
@@ -606,9 +593,13 @@
                selected-subs
                icymi-recs
                candidate-digest-skips
-               item-digest-skips]})
+               item-digest-skips
+               read-urls
+               clicked-ads]})
 
 (comment
+
+  (require '[com.biffweb :as biff])
 
   (let [ctx (biff/merge-context @com.yakread/system)
         user-id (biff/lookup-id (:biff/db ctx) :user/email "jacob@thesample.ai")]
@@ -619,7 +610,7 @@
                         #_[{:user/subscriptions [:sub/affinity-high :sub/title]}]
                         #_[{:user/discover-recs [:item/url]}])
 
-    (->> (lib.pathom/process (assoc-in ctx [:session :uid] user-id)
+    (->> (p.eql/process (assoc-in ctx [:session :uid] user-id)
                              {:user/id user-id}
                              #_[{:user/sub-recs [:item/title]}]
                              [{:user/subscriptions [:sub/affinity-low

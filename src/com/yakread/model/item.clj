@@ -1,96 +1,145 @@
 (ns com.yakread.model.item
   (:require
    [clojure.string :as str]
-   [com.biffweb :as biff :refer [q]]
    [com.wsscode.pathom3.connect.operation :as pco :refer [? defresolver]]
+   [com.yakread.lib.core :as lib.core]
    [com.yakread.lib.s3 :as lib.s3]
    [com.yakread.lib.serialize :as lib.serialize]
    [com.yakread.lib.user-item :as lib.user-item]
    [com.yakread.routes :as routes]
-   [rum.core :as rum])
+   [rum.core :as rum]
+   [tick.core :as tick])
   (:import
-   (org.jsoup Jsoup)
-   (com.vdurmont.emoji EmojiParser)))
+   (com.vdurmont.emoji EmojiParser)
+   (org.jsoup Jsoup)))
 
-(defresolver user-favorites [{:keys [biff/db]} {:keys [user/id]}]
-  #::pco{:output [{:user/favorites [:item/id]}]}
-  {:user/favorites (vec (q db
-                           '{:find [item]
-                             :keys [item/id]
-                             :in [user]
-                             :where [[user-item :user-item/user user]
-                                     [user-item :user-item/item item]
-                                     [user-item :user-item/favorited-at]]}
-                           id))})
+(defresolver user-favorites [{:biff/keys [query now] :keys [params]} {:keys [user/id]}]
+  #::pco{:output [{:user/favorites [:item/id
+                                    {:item/user-item [:user-item/id]}]}
+                  :user/more-favorites]}
+  (let [{:keys [before]} (get-in params [:pathom-params :user/bookmarks])
+        before (if (inst? before)
+                 before
+                 now)
+        page-size 200
+        results (into []
+                      (map (fn [{:keys [user-item/id user-item/item-id]}]
+                             {:item/id item-id
+                              :item/user-item {:user-item/id id}}))
+                      (query {:select [:user-item/id :user-item/item-id]
+                              :from :user-item
+                              :where [:and
+                                      [:= :user-item/user-id id]
+                                      [:< :user-item/favorited-at before]]
+                              :order-by [[:user-item/favorited-at :desc]]
+                              :limit page-size}))]
 
-(defresolver user-bookmarks [{:keys [biff/db]} {:keys [user/id]}]
-  #::pco{:output [{:user/bookmarks [:item/id]}]}
-  {:user/bookmarks (vec (q db
-                           '{:find [item]
-                             :keys [item/id]
-                             :in [user]
-                             :where [[user-item :user-item/user user]
-                                     [user-item :user-item/item item]
-                                     [user-item :user-item/bookmarked-at]]}
-                           id))})
+    {:user/favorites results
+     :user/more-favorites (= page-size (count results))}))
 
-(defresolver unread-bookmarks [{:keys [biff/db]} {:user/keys [bookmarks]}]
+(defresolver user-bookmarks [{:biff/keys [query now] :keys [params]} {:keys [user/id]}]
+  #::pco{:output [{:user/bookmarks [:item/id
+                                    {:item/user-item [:user-item/id]}]}
+                  :user/more-bookmarks]}
+  (let [{:keys [before]} (get-in params [:pathom-params :user/bookmarks])
+        before (if (inst? before)
+                 before
+                 now)
+        page-size 200
+        results (into []
+                      (map (fn [{:keys [user-item/id user-item/item-id]}]
+                             {:item/id item-id
+                              :item/user-item {:user-item/id id}}))
+                      (query {:select [:user-item/id :user-item/item-id]
+                              :from :user-item
+                              :where [:and
+                                      [:= :user-item/user-id id]
+                                      [:< :user-item/bookmarked-at before]]
+                              :order-by [[:user-item/bookmarked-at :desc]]
+                              :limit page-size}))]
+    {:user/bookmarks results
+     :user/more-bookmarks (= page-size (count results))}))
+
+(defresolver unread-bookmarks [{:user/keys [bookmarks]}]
   #::pco{:input [{:user/bookmarks [:item/id
                                    :item/unread]}]
          :output [{:user/unread-bookmarks [:item/id]}]}
   {:user/unread-bookmarks (filterv :item/unread bookmarks)})
 
-(defresolver n-skipped [{:keys [biff/db session]} items]
-  #::pco{:input [:xt/id]
+(defresolver n-skipped [{:biff/keys [query] :keys [session]} items]
+  #::pco{:input [:item/id]
          :output [:item/n-skipped]
          :batch? true}
-  (let [id->n-skipped (into {}
-                            (q db
-                               '{:find [item (count skip)]
-                                 :in [user [item ...]]
-                                 :where [[skip :skip/user user]
-                                         [skip :skip/items item]]}
-                               (:uid session)
-                               (mapv :xt/id items)))]
-    (mapv (fn [item]
-            (assoc item :item/n-skipped (get id->n-skipped (:xt/id item) 0)))
-          items)))
+  (let [results (query {:select [[:skip/item-id :item/id]
+                                      [[:count :skip/id] :item/n-skipped]]
+                             :from :skip
+                             :join [:reclist [:= :skip/reclist-id :reclist/id]]
+                             :where [:and
+                                     [:= :reclist/user-id (:uid session)]
+                                     [:in :skip/item-id (mapv :item/id items)]]
+                             :group-by :skip/item-id})]
+    (lib.core/restore-order items
+                            :item/id
+                            results
+                            (fn [{:keys [item/id]}]
+                              {:item/id id
+                               :item/n-skipped 0}))))
 
-(defresolver user-item [{:keys [biff/db session]} items]
-  #::pco{:input [:xt/id]
-         :output [{:item/user-item [:xt/id]}]
+(defresolver ad-n-skipped [{:biff/keys [query] :keys [session]} ads]
+  #::pco{:input [:ad/id]
+         :output [:item/n-skipped]
          :batch? true}
-  (let [id->user-item (update-vals
-                       (into {} (q db
-                                   '{:find [item user-item]
-                                     :in [user [item ...]]
-                                     :where [[user-item :user-item/user user]
-                                             [user-item :user-item/item item]]}
-                                   (:uid session)
-                                   (mapv :xt/id items)))
-                       #(hash-map :xt/id %))]
-    (mapv (fn [item]
-            (merge item
-                   (some->> (get id->user-item (:xt/id item))
-                            (hash-map :item/user-item))))
-          items)))
+  (let [results (query {:select [[:skip/ad-id :ad/id]
+                                      [[:count :skip/id] :item/n-skipped]]
+                             :from :skip
+                             :join [:reclist [:= :skip/reclist-id :reclist/id]]
+                             :where [:and
+                                     [:= :reclist/user-id (:uid session)]
+                                     [:in :skip/ad-id (mapv :ad/id ads)]]
+                             :group-by :skip/ad-id})]
+    (lib.core/restore-order ads
+                            :ad/id
+                            results
+                            (fn [{:keys [ad/id]}]
+                              {:ad/id id
+                               :item/n-skipped 0}))))
 
-(defresolver image-from-feed [{:keys [biff/db]} items]
+(defresolver user-item [{:biff/keys [query] :keys [session]} items]
+  #::pco{:input [:item/id]
+         :output [{:item/user-item [:user-item/id]}]
+         :batch? true}
+  (let [item-ids (into #{} (map :item/id items))
+        results (into []
+                      (keep (fn [{:keys [user-item/id user-item/item-id]}]
+                              (when (item-ids item-id)
+                                {:item/id item-id :item/user-item {:user-item/id id}})))
+                      (query {:select [:user-item/id :user-item/item-id]
+                              :from :user-item
+                              :where [:and
+                                      [:= :user-item/user-id (:uid session)]
+                                      [:in :user-item/item-id (vec item-ids)]]}))]
+    (lib.core/restore-order items :item/id results
+                            (fn [{:keys [item/id]}]
+                              {:item/id id :item/user-item {}}))))
+
+(defresolver image-from-feed [{:biff/keys [query]} items]
   #::pco{:input [(? :item/feed-url)
-                 {(? :item.feed/feed) [:feed/image-url]}]
+                 {(? :item/feed) [:feed/image-url]}]
          :output [:item/image-url]
          :batch? true}
-  (let [url->image (into {} (q db
-                               '{:find [url image]
-                                 :in [[url ...]]
-                                 :where [[feed :feed/url url]
-                                         [feed :feed/image-url image]]}
-                               (keep :item/feed-url items)))]
-    (vec
-     (for [{:keys [item.feed/feed item/feed-url] :as item} items]
-       (when-some [image (or (:feed/image-url feed)
-                             (url->image feed-url))]
-         {:item/image-url image})))))
+  (let [feed-urls (keep :item/feed-url items)
+        url->image (into {}
+                         (map (juxt :feed/url :feed/image-url))
+                         (when (not-empty feed-urls)
+                           (query {:select [:feed/url :feed/image-url]
+                                   :from :feed
+                                   :where [:in :feed/url feed-urls]})))]
+    (mapv (fn [{:keys [item/feed item/feed-url]}]
+            (if-some [image (or (:feed/image-url feed)
+                                (url->image feed-url))]
+              {:item/image-url image}
+              {}))
+          items)))
 
 (defresolver unread [{:keys [item/user-item]}]
   #::pco{:input [{(? :item/user-item) [(? :user-item/viewed-at)
@@ -100,86 +149,117 @@
                                        (? :user-item/reported-at)]}]}
   {:item/unread (not (lib.user-item/read? user-item))})
 
-(defresolver history-items [{:keys [biff/db] :as ctx}
+(defresolver history-items [{:biff/keys [query] :as ctx}
                             {:keys [session/user
                                     params/paginate-after]}]
-  #::pco{:input [{:session/user [:xt/id]}
+  #::pco{:input [{:session/user [:user/id]}
                  (? :params/paginate-after)]
-         :output [{:user/history-items [:xt/id
-                                        {:item/user-item [:xt/id]}]}]}
-  (let [{:keys [batch-size]
-         :or {batch-size 100}} (pco/params ctx)]
+         :output [{:user/history-items [:item/id
+                                        {:item/user-item [:user-item/id]}]}]}
+  (let [{:keys [batch-size] :or {batch-size 100}} (pco/params ctx)]
     {:user/history-items
-     (->> (q db
-             '{:find [(pull user-item [*])]
-               :in [user]
-               :where [[user-item :user-item/user user]]}
-             (:xt/id user))
-          (keep (fn [[usit]]
+     (->> (query {:select [:user-item/id
+                           :user-item/item-id
+                           :user-item/viewed-at
+                           :user-item/favorited-at
+                           :user-item/disliked-at
+                           :user-item/reported-at]
+                  :from :user-item
+                  :where [:= :user-item/user-id (:user/id user)]})
+          (keep (fn [usit]
                   (when-some [t (some->> [:user-item/viewed-at
                                           :user-item/favorited-at
                                           :user-item/disliked-at
                                           :user-item/reported-at]
                                          (keep usit)
                                          not-empty
-                                         (apply max-key inst-ms))]
+                                         (apply tick/max))]
                     (assoc usit :t t))))
           (sort-by :t #(compare %2 %1))
-          (drop-while (fn [{:keys [user-item/item]}]
+          (drop-while (fn [{:keys [user-item/item-id]}]
                         (and paginate-after
-                             (not= item paginate-after))))
-          (remove (comp #{paginate-after} :user-item/item))
+                             (not= item-id paginate-after))))
+          (remove (comp #{paginate-after} :user-item/item-id))
           (take batch-size)
-          (mapv (fn [{:keys [xt/id user-item/item]}]
-                  {:xt/id item
-                   :item/user-item {:xt/id id}})))}))
+          (mapv (fn [{:keys [user-item/id user-item/item-id]}]
+                  {:item/id item-id
+                   :item/user-item {:user-item/id id}})))}))
 
-;; TODO why do I have to put ? in the input?
-(defresolver current-item [{:keys [biff/db]} input]
-  #::pco{:input [{(? :user/mv) [{(? :mv.user/current-item) [:xt/id]}]}]
+(defresolver current-item [{:biff/keys [query]} {:keys [user/id]}]
+  #::pco{:input [:user/id]
          :output [{:user/current-item [:item/id :item/rec-type]}]}
-  (when-some [id (get-in input [:user/mv :mv.user/current-item :xt/id])]
+  (when-some [{:user-item/keys [item-id]}
+              (first (query {:select [:user-item/item-id]
+                             :from :user-item
+                             :where [:and
+                                     [:= :user-item/user-id id]
+                                     [:is-not :user-item/viewed-at nil]]
+                             :order-by [[:user-item/viewed-at :desc]]
+                             :limit 1}))]
     {:user/current-item
-     {:item/id id
+     {:item/id item-id
       :item/rec-type :item.rec-type/current}}))
 
-(defresolver source [{:keys [item.email/sub item.feed/feed]}]
-  {::pco/input [{(? :item.email/sub) [:xt/id]}
-                {(? :item.feed/feed) [:xt/id]}]
+(defresolver source [{:keys [item/email-sub-id item/feed-id]}]
+  {::pco/input [(? :item/email-sub-id)
+                (? :item/feed-id)]
    ::pco/output [{:item/source [:xt/id]}]}
-  (when-some [source (or sub feed)]
-    {:item/source source}))
+  (when-some [source-id (or email-sub-id feed-id)]
+    {:item/source {:xt/id source-id}}))
 
-(defresolver sub [{:keys [biff/db session]} {:keys [item/id item.email/sub item.feed/feed]}]
-  {::pco/input [:item/id
-                {(? :item.email/sub) [:xt/id]}
-                {(? :item.feed/feed) [:xt/id]}]
-   ::pco/output [{:item/sub [:xt/id]}]}
-  (when-some [sub (or sub
-                      (when feed
-                        (some->> (biff/lookup-id db
-                                                 :sub/user (:uid session)
-                                                 :sub.feed/feed (:xt/id feed))
-                                 (hash-map :xt/id))))]
-    {:item/sub sub}))
+(defresolver email-sub [{:keys [item/email-sub-id]}]
+  {::pco/input [:item/email-sub-id]
+   ::pco/output [{:item/sub [:sub/id]}]}
+  {:item/sub {:sub/id email-sub-id}})
+
+(defresolver feed-sub [{:biff/keys [query] :keys [session]} inputs]
+  {::pco/input [:item/feed-id]
+   ::pco/output [{:item/sub [:sub/id]}]
+   ::pco/batch? true}
+  (let [feed-ids (into [] (map :item/feed-id) inputs)
+        feed->sub (into {}
+                        (map (juxt :sub/feed-id :sub/id))
+                        (when (not-empty feed-ids)
+                          (query {:select [:sub/id :sub/feed-id]
+                                  :from :sub
+                                  :where [:and
+                                          [:= :sub/user-id (:uid session)]
+                                          [:in :sub/feed-id feed-ids]]})))]
+    (mapv (fn [{:keys [item/feed-id]}]
+            {:item/sub {:sub/id (get feed->sub feed-id)}})
+          inputs)))
 
 (defresolver from-params-unsafe [{:keys [path-params params]} _]
-  #::pco{:output [{:params/item-unsafe [:xt/id]}]}
+  #::pco{:output [{:params/item-unsafe [:item/id]}]}
   (when-some [item-id (or (some-> (:item-id path-params) lib.serialize/url->uuid)
                           (:item/id params))]
-    {:params/item-unsafe {:xt/id item-id}}))
+    {:params/item-unsafe {:item/id item-id}}))
 
-(defresolver from-params [{:keys [session yakread.model/item-candidate-ids]}
+(defresolver from-params [{:keys [session yakread.model/item-candidate-ids] :biff/keys [query]}
                           {:keys [params/item-unsafe]}]
-  #::pco{:input [{:params/item-unsafe [:xt/id
-                                       {(? :item/sub) [:xt/id
-                                                       :sub/user]}
-                                       {(? :item/user-item) [:xt/id]}]}]
-         :output [{:params/item [:xt/id]}]}
-  (when (or (= (:uid session) (get-in item-unsafe [:item/sub :sub/user :xt/id]))
-            (not-empty (:item/user-item item-unsafe))
-            (contains? item-candidate-ids (:xt/id item-unsafe)))
-    {:params/item item-unsafe}))
+  #::pco{:input [{:params/item-unsafe [:item/id]}]
+         :output [{:params/item [:item/id]}]}
+  (let [item-id (:item/id item-unsafe)]
+    (when (or (contains? item-candidate-ids item-id)
+              (seq (query {:select [:user-item/id]
+                           :from :user-item
+                           :where [:and
+                                   [:= :user-item/user-id (:uid session)]
+                                   [:= :user-item/item-id item-id]]
+                           :limit 1}))
+              (seq (query {:select [:sub/id]
+                           :from :sub
+                           :where [:and
+                                   [:= :sub/user-id (:uid session)]
+                                   [:or
+                                    [:in :sub/id {:select [:item/email-sub-id]
+                                                  :from :item
+                                                  :where [:= :item/id item-id]}]
+                                    [:in :sub/feed-id {:select [:item/feed-id]
+                                                       :from :item
+                                                       :where [:= :item/id item-id]}]]]
+                           :limit 1})))
+      {:params/item {:item/id item-id}})))
 
 (defresolver item-id [{:keys [xt/id item/ingested-at]}]
   {:item/id id})
@@ -213,14 +293,15 @@
                                      "https://")))
      (.outerHtml doc))})
 
-(defresolver doc-type [{:keys [item.feed/feed
-                               item.email/sub]}]
-  #::pco{:input [{(? :item.feed/feed) [:xt/id]}
-                 {(? :item.email/sub) [:xt/id]}]
+(defresolver doc-type [{:keys [item/feed-id
+                               item/email-sub-id]}]
+  #::pco{:input [(? :item/feed-id)
+                 (? :item/email-sub-id)]
          :output [:item/doc-type]}
   (cond
-    feed {:item/doc-type :item/feed}
-    sub {:item/doc-type :item/email}))
+    feed-id {:item/doc-type :item/feed}
+    email-sub-id {:item/doc-type :item/email}
+    :else {:item/doc-type :item/direct}))
 
 (defresolver digest-url [{:biff/keys [base-url href-safe]} {:item/keys [id url rec-type]}]
   {::pco/input [:item/id
@@ -240,25 +321,25 @@
 (defresolver clean-title [{:keys [item/title]}]
   {:item/clean-title (str/trim (EmojiParser/removeAllEmojis title))})
 
-(defresolver digest-sends [{:keys [biff/db session]} items]
-  {::pco/input [:xt/id]
+(defresolver digest-sends [{:biff/keys [query] :keys [session]} items]
+  {::pco/input [:item/id]
    ::pco/output [:item/n-digest-sends]
    ::pco/batch? true}
-  (let [user-id (:uid session)
-        item-ids (mapv :xt/id items)
-        item->n-digests (into {}
-                              (q db
-                                 '{:find [item (count digest)]
-                                   :in [user [item ...]]
-                                   :timeout 999999
-                                   :where [[digest :digest/user user]
-                                           (or-join [digest item]
-                                             [digest :digest/ad item]
-                                             [digest :digest/icymi item]
-                                             [digest :digest/discover item])]}
-                                 user-id
-                                 item-ids))]
-    (mapv #(assoc % :item/n-digest-sends (get item->n-digests (:xt/id %) 0)) items)))
+  (let [item-ids (mapv :item/id items)
+        uid (:uid session)
+        item-counts (query {:select [:digest-item/item-id
+                                     [[:count :digest-item/digest-id] :n]]
+                            :from :digest-item
+                            :join [:digest [:= :digest-item/digest-id :digest/id]]
+                            :where [:and
+                                    [:= :digest/user-id uid]
+                                    [:in :digest-item/item-id item-ids]]
+                            :group-by :digest-item/item-id})
+        id->count (into {} (map (juxt :digest-item/item-id :n)) item-counts)]
+    (mapv (fn [{:keys [item/id]}]
+            {:item/id id
+             :item/n-digest-sends (get id->count id 0)})
+          items)))
 
 (def module
   {:resolvers [user-favorites
@@ -270,11 +351,13 @@
                from-params-unsafe
                image-from-feed
                item-id
-               sub
+               email-sub
+               feed-sub
                unread
                user-item
                xt-id
                n-skipped
+               ad-n-skipped
                unread-bookmarks
                history-items
                current-item

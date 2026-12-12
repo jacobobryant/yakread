@@ -1,29 +1,89 @@
 (ns com.yakread.lib.test
-  (:require [clojure.data.generators :as gen]
-            [clojure.edn :as edn]
-            [clojure.java.io :as io]
-            [clojure.pprint :as pprint :refer [pprint]]
-            [clojure.set :as set]
-            [clojure.string :as str]
-            [clojure.test :as test :refer [is]]
-            [clojure.test.check :as tc]
-            [clojure.test.check.clojure-test :refer [defspec]]
-            [clojure.test.check.generators :as tc-gen]
-            [clojure.test.check.properties :as prop]
-            [clojure.tools.logging :as log]
-            [com.biffweb :as biff]
-            [com.stuartsierra.dependency :as dep]
-            [com.yakread :as main]
-            [com.yakread.lib.route :as lib.route]
-            [com.yakread.util.biff-staging :as biffs]
-            [fugato.core :as fugato]
-            [lambdaisland.uri :as uri]
-            [malli.experimental.time.generator]
-            [malli.generator :as malli.g]
-            [time-literals.read-write :as time-literals]
-            [xtdb.api :as xt]
-            [clojure.java.classpath :as cp])
-  (:import [java.time Instant]))
+  (:require
+   [clojure.data.generators :as gen]
+   [clojure.edn :as edn]
+   [clojure.java.classpath :as cp]
+   [clojure.java.io :as io]
+   [clojure.pprint :as pprint :refer [pprint]]
+   [clojure.string :as str]
+   [clojure.tools.logging :as log]
+   [clojure.walk :as walk]
+   [com.biffweb :as biff]
+   [com.biffweb.sqlite :as biff.sqlite]
+   [com.yakread :as main]
+   [com.yakread.lib.route :as lib.route]
+   [next.jdbc :as jdbc]
+   [tick.core :as tick]
+   [time-literals.read-write :as time-literals])
+  (:import
+   [java.time Instant]))
+
+(def zero-uuid #uuid "00000000-0000-0000-0000-000000000000")
+
+(defn- truncate-str
+  "Truncates a string s to be at most n characters long, appending an ellipsis if any characters were removed."
+  [s n]
+  (if (<= (count s) n)
+    s
+    (str (subs s 0 (dec n)) "…")))
+
+(defn truncate [data]
+  (walk/postwalk (fn [data]
+                   (if (string? data)
+                     (truncate-str data 50)
+                     data))
+                 data))
+
+
+
+(defn execute [conn & args]
+  (apply biff.sqlite/execute
+         {:biff.sqlite/columns main/columns
+          :biff.sqlite/read-pool conn
+          :biff.sqlite/write-conn conn}
+         args))
+
+(defn start-test-sqlite [table->records]
+  (let [conn (jdbc/get-connection "jdbc:sqlite::memory:")
+        schema-sql (biff.sqlite/generate-schema-sql
+                    {:biff.sqlite/columns main/columns})]
+    (doseq [statement (-> schema-sql
+                          (str/replace #"NOT NULL" "")
+                          (str/replace #"(?m)--.*$" "")
+                          (str/split #";"))
+            :let [statement (not-empty (str/trim statement))]
+            :when statement]
+      (jdbc/execute! conn [statement]))
+    (doseq [[table records] table->records]
+      (execute conn {:insert-into table :values records}))
+    conn))
+
+(defmacro with-sqlite [[ctx-sym db-contents] & body]
+  `(with-open [conn# (start-test-sqlite ~db-contents)]
+     (let [~ctx-sym {:biff.sqlite/columns main/columns
+                     :biff.sqlite/read-pool conn#
+                     :biff.sqlite/write-conn conn#
+                     :biff/query (partial execute conn#)}]
+       ~@body)))
+
+(defn test-route [route method & args]
+  (let [[state opts] (if (keyword? (first args))
+                       args
+                       [method (first args)])
+        {:keys [db db*] :as ctx} opts
+        [_ {f method :as handlers}] route]
+    (assert (some? handlers) "invalid route")
+    (assert (some? f)
+            (if (some? method)
+              "invalid :request-method"
+              ":request-method is required"))
+    ;; TODO use a var from this namespace maybe?
+    (binding [lib.route/*testing* true]
+      (cond
+        db* (with-sqlite [ctx* db*]
+              (f (merge ctx ctx*) state))
+        :else (f ctx state)))))
+
 
 (defn- read-string* [s & [extra-readers]]
   (edn/read-string {:readers (merge time-literals/tags
@@ -39,12 +99,14 @@
        (map #(.getPath %))))
 
 (defn- truncate-ex [ex filter-str]
-  (let [;; There might be a better way to get the exception as stack trace as a vector.
-        ex (edn/read-string {:readers {'error identity}} (pr-str ex))
-        new-trace (->> (:trace ex)
-                       (take-while #(not (str/includes? (str (first %)) filter-str)))
-                       vec)]
-    (assoc ex :trace new-trace)))
+  (try
+    (doto ex
+      (.setStackTrace
+       (->> (.getStackTrace ex)
+            (take-while #(not (str/includes? (.getClassName %) filter-str)))
+            (into-array java.lang.StackTraceElement))))
+    (catch Exception _
+      ex)))
 
 (defn tapped*
   "Calls (f) and returns a tuple of f's return value along with a vector of everything that was
@@ -73,8 +135,9 @@
   (let [[result tap-results]
         (tapped
          (try
-           {:result (eval (:eval example))}
-           (catch Exception e
+           {:result (binding [gen/*rnd* (java.util.Random. 0)]
+                      (walk/postwalk identity (eval (:eval example))))}
+           (catch Throwable e
              ;; Only show the part of the stack trace that come from the eval'd code.
              {:ex (truncate-ex e "com.yakread.lib.test$eval_STAR_")})))]
     (sorted-map*
@@ -89,22 +152,56 @@
     (.write *out* (str "#biff/file " (pr-str (.getPath obj))))
     (clojure.pprint/simple-dispatch obj)))
 
-(defn run-examples! []
-  (doseq [f (find-resources "_test.edn")
+(defn pretty-spit [file x]
+  (pprint/with-pprint-dispatch pprint-dispatch
+    (spit file (with-out-str (biff/pprint x)))))
+
+(defn load-fixtures [test-filename sym->fixture-code]
+  (let [fixture-file (io/file (str/replace test-filename #"_test.edn$" "_fixtures.edn"))
+        existing-fixtures (when (.exists fixture-file)
+                            (read-string* (slurp fixture-file)))
+        new-fixtures (-> (apply dissoc sym->fixture-code (keys existing-fixtures))
+                         (update-vals eval))
+        fixtures (-> (merge existing-fixtures new-fixtures)
+                     (select-keys (keys sym->fixture-code))
+                     not-empty)]
+    (cond
+      (and (empty? fixtures) (.exists fixture-file))
+      (io/delete-file fixture-file)
+
+      (not= existing-fixtures fixtures)
+      (pretty-spit fixture-file fixtures))
+    fixtures))
+
+(let [limit 60000]
+  ;; string literals are apparently limited to 65535 bytes when compiling (eval'ing) code.
+  (defn break-up-strings [x]
+    (walk/postwalk
+     (fn [x]
+       (if (and (string? x) (< limit (count x)))
+         `(str ~@(mapv #(apply str %) (partition-all limit x)))
+         x))
+     x)))
+
+(defn run-examples! [& {:keys [ext]}]
+  (doseq [f (find-resources (or ext "_test.edn"))
           :let [f-contents (read-string* (slurp f)
                                          {'error (constantly nil)})
                 ns-sym (symbol (str "tmp" (rand-int 999999)))
                 tests (binding [*ns* (create-ns ns-sym)]
                         (refer 'clojure.core)
                         (run! require (:require f-contents))
-                        (mapv eval* (remove #{'_} (:tests f-contents))))
+                        (doseq [[sym fixture] (load-fixtures f (:fixtures f-contents))]
+                          (eval `(def ~sym ~(break-up-strings fixture))))
+                        (->> (:tests f-contents)
+                             (remove #{'_} )
+                             (mapv eval*)))
                 _ (remove-ns ns-sym)
                 ;; Add some underscores for visual separation.
                 tests (vec (interleave tests (repeat '_)))]]
     (when (not= tests (:tests f-contents))
       (println "Updating tests in" f)
-      (pprint/with-pprint-dispatch pprint-dispatch
-        (spit f (with-out-str (biff/pprint (assoc f-contents :tests tests))))))))
+      (pretty-spit f (assoc f-contents :tests tests)))))
 
 (defn instant [year & [month & [day & [hour & [minute & [second*]]]]]]
   (Instant/parse (format "%04d-%02d-%02dT%02d:%02d:%02dZ"
@@ -115,12 +212,11 @@
                          (or minute 0)
                          (or second* 0))))
 
-(defmacro with-db [[db-sym docs] & body]
-  `(with-open [node# (xt/start-node {})]
-     (xt/await-tx node# (xt/submit-tx node# (for [doc# ~docs]
-                                              [::xt/put doc#])))
-     (let [~db-sym (xt/db node#)]
-       ~@body)))
+(defn zdt [& args]
+  (tick/in (apply instant args) "UTC"))
+
+(defn uuid [n]
+  (parse-uuid (format "%04d0000-0000-0000-0000-%012d" n n)))
 
 (defn queue [& jobs]
   (let [queue (java.util.concurrent.PriorityBlockingQueue. 11 (fn [a b] 0))]
@@ -136,8 +232,7 @@
 
 (def initial-system
   (merge main/initial-system
-         {:biff.xtdb/topology :memory
-          :biff.index/dir :tmp}))
+         {:biff.index/dir :tmp}))
 
 (defn start!
   ([components]
@@ -152,7 +247,7 @@
 
 ;;; ---
 
-(defn- actual [{:keys [biff.test/fixtures
+#_(defn- actual [{:keys [biff.test/fixtures
                        biff.test/empty-db
                        biff/modules
                        biff/router]
@@ -182,7 +277,7 @@
     (if (not-empty db-contents)
       (with-open [node (xt/start-node {})]
         (xt/await-tx node (xt/submit-tx node (for [doc db-contents]
-                                               [::xt/put doc])))
+                                               [:xtdb.api/put doc])))
         (sut (assoc ctx :biff/db (xt/db node))))
       (sut (assoc ctx :biff/db empty-db)))))
 
@@ -213,7 +308,7 @@
     (when (.exists file)
       (read-string* (slurp file)))))
 
-(defn write-examples! [{:biff.test/keys [current-ns examples] :as ctx}]
+#_(defn write-examples! [{:biff.test/keys [current-ns examples] :as ctx}]
   (binding [gen/*rnd* (java.util.Random. 0)
             *print-namespace-maps* true
             lib.route/*testing* true]
@@ -230,7 +325,7 @@
               (println))
             (println "]")))))))
 
-(defn check-examples! [{:biff.test/keys [examples current-ns] :as ctx}]
+#_(defn check-examples! [{:biff.test/keys [examples current-ns] :as ctx}]
   (binding [gen/*rnd* (java.util.Random. 0)
             *print-namespace-maps* true
             lib.route/*testing* true]
@@ -289,88 +384,16 @@
         (inc (apply max (mapv #(rank graph % overrides) deps)))
         1)))
 
-;; TODO
-;; - support ref attrs that are cardinality-many
-;; - set default weights such that explicitly passed schemas are equal
-;; - improve shrinking
-;; - maybe don't use fugato
-(defn make-model [{:keys [biff/malli-opts schemas rank-overrides]}]
-  (when-not (set? schemas)
-    (throw (ex-info (str "`schemas` must be a set; got " (type schemas) " instead.")
-                    {:schemas schemas})))
-  (let [schema->ast (into {}
-                          (map (fn [ast]
-                                 [(-> ast :properties :schema)
-                                  ast]))
-                          (biffs/doc-asts main/malli-opts))
-        graph (reduce (fn [graph [doc-schema target-schema]]
-                        (dep/depend graph doc-schema target-schema))
-                      (dep/graph)
-                      (for [[doc-schema ast] schema->ast
-                            [_ {:keys [properties]}] (:keys ast)
-                            target-schema (:biff/ref properties)]
-                        [doc-schema target-schema]))
-        schemas (filterv (fn [schema]
-                           (or (schemas schema)
-                               (some #(dep/depends? graph % schema) schemas)))
-                         (dep/topo-sort graph))]
-    (into {}
-          (for [schema schemas
-                :let [deps (get-in graph [:dependencies schema])
-                      attr->properties (update-vals (get-in schema->ast [schema :keys])
-                                                    :properties)
-                      required-deps (->> (vals attr->properties)
-                                         (remove :optional)
-                                         (mapcat :biff/ref))
-                      attr->targets (into {}
-                                          (keep (fn [[attr properties]]
-                                                  (when-some [targets (:biff/ref properties)]
-                                                    [attr targets])))
-                                          attr->properties)]]
-            [schema {:freq (Math/pow 2 (rank graph schema rank-overrides))
-                     :run? (fn [state]
-                             (every? #(contains? state %) required-deps))
-                     :args (fn [state]
-                             (tc-gen/tuple
-                              (reduce (fn [gen [attr targets]]
-                                        (tc-gen/bind gen
-                                                     (fn [doc]
-                                                       (if (or (not (contains? doc attr))
-                                                               (empty? targets))
-                                                         (tc-gen/return (dissoc doc attr))
-                                                         (tc-gen/let [target (tc-gen/elements targets)
-                                                                      target-id (tc-gen/elements (keys (get state target)))]
-                                                           (assoc doc attr target-id))))))
-                                      (malli.g/generator schema malli-opts)
-                                      (for [[attr targets] attr->targets]
-                                        [attr (filterv #(contains? state %) targets)]))))
-                     :next-state (fn [state {[doc] :args}]
-                                   (-> state
-                                       (assoc-in [schema (:xt/id doc)] doc)
-                                       (update ::referenced (fnil into #{}) (keep doc (keys attr->targets)))))
-                     :valid? (fn [state {[doc] :args}]
-                               (->> (keys attr->targets)
-                                    (keep doc)
-                                    (every? #(contains? (::referenced state) %))))}]))))
-
 (defn- indexer-actual [indexer docs]
   (->> docs
        (reduce (fn [changes doc]
                  (merge changes
                         (indexer #:biff.index{:index-get changes
-                                              :op ::xt/put
+                                              :op :xtdb.api/put
                                               :doc doc})))
                {})
        (remove (comp nil? val))
        (into {})))
-
-(defn indexer-prop [{:keys [indexer model-opts expected-fn]}]
-  (let [model (make-model model-opts)]
-    (prop/for-all [commands (fugato/commands model {} 5 1)]
-      (let [docs (mapv (comp first :args) commands)
-            expected (expected-fn docs)
-            actual (indexer-actual indexer docs)]
-        (is (= expected actual))))))
 
 (def ^:dynamic *defspec-opts* {:num-tests 25})
 
@@ -391,7 +414,7 @@
                doc)
         [changes steps] (reduce (fn [[changes steps] doc]
                                   (let [new-changes (indexer #:biff.index{:index-get changes
-                                                                          :op ::xt/put
+                                                                          :op :xtdb.api/put
                                                                           :doc doc})]
                                     [(merge changes new-changes)
                                      (into steps [doc
@@ -408,7 +431,7 @@
         (biff/pprint (conj steps state))))
     (str tmp-file)))
 
-(defn test-index [index opts]
+#_(defn test-index [index opts]
   (let [num-tests (:num-tests opts)
         prop-opts (assoc (select-keys opts [:model-opts :expected-fn])
                          :indexer (:indexer index))
@@ -422,7 +445,7 @@
                  true (assoc :index (:id index)))]
     result))
 
-(defmacro deftest-index [index opts]
+#_(defmacro deftest-index [index opts]
   (assert (symbol? index) (str "First argument must be a symbol, instead got: " (pr-str index)))
   `(test/deftest ~(symbol (str (name index) "-test"))
      (prn (test-index ~index ~opts))))

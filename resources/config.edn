@@ -12,22 +12,33 @@
  :biff.system-properties/clojure.main.report "stderr"
 
  :biff.tasks/css-output "target/resources/public/css/main.css"
- :biff.tasks/deploy-cmd ["git" "push" "prod" "master"]
  :biff.tasks/deploy-untracked-files [#ref [:biff.tasks/css-output] "config.env"
                                      "target/classes/com/yakread/AverageRating.class"]
  :biff.tasks/generate-assets-fn com.yakread/generate-assets!
+ ;; Used by the `deploy` task in dev/tasks.clj: git-pushes to
+ ;; <deployment-name>@<deploy-host>:/home/<deployment-name>/repo, uploads the
+ ;; untracked files ([src dest] pairs), then restarts the <deployment-name>
+ ;; systemd service.
+ :yakread.deploy/deployment-name "yakread"
+ :yakread.deploy/deploy-host #or [#biff/env DEPLOY_HOST "yakread.com"]
+ :yakread.deploy/untracked-files [[#ref [:biff.tasks/css-output] #ref [:biff.tasks/css-output]]
+                                  ["target/classes/com/yakread/AverageRating.class"
+                                   "target/classes/com/yakread/AverageRating.class"]
+                                  ["config.prod.env" "config.env"]]
  :biff.tasks/main-ns com.yakread
  :biff.tasks/on-soft-deploy "\"(com.yakread/on-save @com.yakread/system)\""
  :biff.tasks/server #biff/env SERVER
- :biff.xtdb.jdbc/jdbcUrl #biff/secret "XTDB_JDBC_URL"
- :biff.xtdb/dir "storage/xtdb"
- :biff.xtdb/topology #keyword #or [#profile {:prod #biff/env "PROD_XTDB_TOPOLOGY" :default #biff/env "XTDB_TOPOLOGY"}
-                                   "standalone"]
  :biff/domain #biff/env DOMAIN
  :biff/base-url #profile {:prod #join ["https://" #biff/env DOMAIN] :default "http://localhost:8080"}
  :biff/host #profile {:dev "0.0.0.0" :default "localhost"}
  :biff/jwt-secret #biff/secret JWT_SECRET
- :biff/port 8080
+ :biff/port #long #or [#biff/env PORT "8080"]
+
+ :biff.sqlite/generate-schema #profile {:dev true}
+ :biff.sqlite/litestream-bucket       #biff/env LITESTREAM_BUCKET
+ :biff.sqlite/litestream-endpoint     #biff/env LITESTREAM_ENDPOINT
+ :biff.sqlite/litestream-access-key-id     #biff/env LITESTREAM_ACCESS_KEY_ID
+ :biff.sqlite/litestream-secret-access-key #biff/secret LITESTREAM_SECRET_ACCESS_KEY
 
  :mailersend/api-key  #profile {:prod #biff/secret MAILERSEND_API_KEY}
  :mailersend/from     #biff/env MAILERSEND_FROM
@@ -64,15 +75,18 @@
  :yakread.s3.images/edge    #biff/env S3_IMAGES_EDGE
  :yakread.s3.export/bucket  #biff/env S3_EXPORT_BUCKET
  :yakread.s3.export/edge    #biff/env S3_EXPORT_EDGE
+ :yakread.s3.errors/origin  #biff/env S3_ERRORS_ORIGIN
+ :yakread.s3.errors/bucket  #biff/env S3_ERRORS_BUCKET
 
  :yakread.pipe.js/base-url #biff/env CLOUD_FN_BASE_URL
  :yakread.pipe.js/secret   #biff/secret CLOUD_FN_SECRET
+ :com.yakread.fx.js/base-url #biff/env CLOUD_FN_BASE_URL
+ :com.yakread.fx.js/secret   #biff/secret CLOUD_FN_SECRET
+ :com.yakread.fx.js/local     #biff/env CLOUD_FN_LOCAL
 
- :yakread.work.sync-all-feeds/enabled      #profile {:prod true :default false}
- :yakread.work.queue-add-candidate/enabled #profile {:prod true :default false}
- :yakread.work.digest/enabled              #profile {:prod true :default false}
-
- :yakread.work.materialized-views/enabled #or [#biff/env MATERIALIZED_VIEWS_ENABLED true]
+ :yakread.work.sync-all-feeds/enabled      #boolean #or [#biff/env ENABLE_SYNC_FEEDS "false"]
+ :yakread.work.queue-add-candidate/enabled #boolean #or [#biff/env ENABLE_ADD_CANDIDATES "false"]
+ :yakread.work.digest/enabled              #boolean #or [#biff/env ENABLE_SEND_DIGESTS "false"]
 
  :biff/alert-email             #biff/env ALERT_EMAIL
  :biff.error-reporting/enabled #profile {:prod true}}

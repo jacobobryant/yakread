@@ -1,123 +1,148 @@
 (ns com.yakread.app.subscriptions.add
   (:require
    [clojure.data.generators :as gen]
-   [com.biffweb :as biff :refer [q]]
+   [com.biffweb :as biff]
+   [com.wsscode.pathom3.connect.operation :refer [?]]
    [com.yakread.lib.content :as lib.content]
    [com.yakread.lib.core :as lib.core]
+   [com.yakread.lib.fx :as fx]
    [com.yakread.lib.middleware :as lib.middle]
-   [com.yakread.lib.pathom :as lib.pathom :refer [?]]
-   [com.yakread.lib.route :refer [defget defpost href redirect]]
+   [com.yakread.lib.route :refer [href redirect]]
    [com.yakread.lib.rss :as lib.rss]
    [com.yakread.lib.ui :as ui]
    [com.yakread.lib.user :as lib.user]
-   [com.yakread.routes :as routes]
-   [xtdb.api :as xt]))
+   [com.yakread.routes :as routes]))
 
 (let [response (fn [success username]
                  {:status 303
                   :headers {"location" (href `page-route (when-not success
                                                            {:error "username-unavailable"
                                                             :email-username username}))}})]
-  (defpost set-username
-    :start
-    (fn [{:keys [biff/db session params]}]
+  (fx/defroute set-username
+    :post
+    (fn [{:keys [biff/query session params]}]
       (let [username (lib.user/normalize-email-username (:username params))]
         (cond
-          (:user/email-username (xt/entity db (:uid session)))
+          (not-empty (query {:select 1
+                             :from :user
+                             :where [:and
+                                     [:= :user/id (:uid session)]
+                                     [:is-not :user/email-username nil]]}))
           (response true nil)
 
+
           (or (empty? username)
-              (biff/lookup-id db :user/email-username username)
-              (biff/lookup-id db :deleted-user/email-username-hash (lib.core/sha256 username)))
+              ;; TODO
+              (not-empty
+               (query {:union
+                       [{:select 1
+                         :from :user
+                         :where [:= :user/email-username username]}
+                        {:select 1
+                         :from :deleted-user
+                         :where [:= :deleted-user/email-username-hash (lib.core/sha256 username)]}]})))
           (response false (:username params))
 
           :else
-          {:biff.pipe/next     [:biff.pipe/tx :end]
-           :biff.pipe.tx/input [{:db/doc-type :user
-                                 :db/op :update
-                                 :xt/id (:uid session)
-                                 :user/email-username [:db/unique username]}]
-           :biff.pipe/catch    :biff.pipe/tx
-           ::username          username})))
+          (merge (response true username)
+                 {:biff.fx/sqlite [{:update :user
+                                    :set {:user/email-username username}
+                                    :where [:= :user/id (:uid session)]}]}))))))
 
-    :end
-    (fn [{:keys [biff.pipe/exception ::username]}]
-      (response (not exception) username))))
+(defn- subscribe-feeds-tx [{:keys [biff/query biff/now session]} feed-urls]
+  (let [user-id (:uid session)
+        results (query {:select [:feed/id :feed/url :sub/id]
+                        :from :feed
+                        :left-join [:sub [:= :feed/id :sub/feed-id]]
+                        :where [:and
+                                [:in :feed/url feed-urls]
+                                [:or
+                                 [:is :sub/user-id nil]
+                                 [:= :sub/user-id user-id]]]})
+        url->feed (into {} (map (juxt :feed/url :feed/id)) results)
+        existing-sub-feed-ids (into #{}
+                                    (comp (filter :sub/id)
+                                          (map :feed/id))
+                                    results)
+        new-feed-docs (for [url feed-urls
+                            :when (not (url->feed url))]
+                        {:feed/id (gen/uuid)
+                         :feed/url url})
+        url->feed (into url->feed
+                        (map (juxt :feed/url :feed/id))
+                        new-feed-docs)
+        new-sub-docs (for [feed (vals url->feed)
+                           :when (not (existing-sub-feed-ids feed))]
+                       {:sub/id (gen/uuid)
+                        :sub/user-id user-id
+                        :sub/created-at now
+                        :sub/record-type [:lift :sub.record-type/feed]
+                        :sub/feed-id feed})]
+    {:feed-ids (vals url->feed)
+     :sqlite (concat
+              (when (not-empty new-feed-docs)
+                [{:insert-into :feed
+                  :values new-feed-docs
+                  :on-conflict [:feed/url]
+                  :do-nothing true}])
+              (when (not-empty new-sub-docs)
+                [{:insert-into :sub
+                  :values new-sub-docs
+                  :on-conflict [:sub/user-id :sub/feed-id :sub/email-from]
+                  :do-nothing true}]))}))
 
-(defn- subscribe-feeds-tx [db user-id feed-urls]
-  (let [url->feed (into {} (q db
-                              '{:find [url feed]
-                                :in [[url ...]]
-                                :where [[feed :feed/url url]]}
-                              feed-urls))]
-    (for [url feed-urls
-          :let [feed-id (get url->feed url (gen/uuid))]
-          doc (concat [{:db/doc-type    :sub/feed
-                        :db.op/upsert   {:sub/user user-id
-                                         :sub.feed/feed feed-id}
-                        :sub/created-at [:db/default :db/now]}]
-                      (when-not (url->feed url)
-                        [{:db/doc-type :feed
-                          :db/op       :create
-                          :xt/id       feed-id
-                          :feed/url    [:db/unique url]}]))]
-      doc)))
+(defn- sync-rss-jobs [feed-ids priority]
+  {:jobs (for [id feed-ids]
+           [:work.subscription/sync-feed
+            {:feed/id id :biff/priority priority}])})
 
-(defn- sync-rss-jobs [tx priority]
-  (for [{:keys [feed/url xt/id]} tx
-        :when url]
-    {:biff.pipe/current :biff.pipe/queue
-     :biff.pipe.queue/id :work.subscription/sync-feed
-     :biff.pipe.queue/job {:feed/id id :biff/priority priority}}))
-
-(defpost add-rss
-  :start
+(fx/defroute add-rss
+  :post
   (fn [{:keys [biff/base-url] {:keys [url]} :params}]
-    {:biff.pipe/next       [:biff.pipe/http :add-urls]
-     :biff.pipe.http/input {:url     (lib.content/add-protocol url)
-                            :method  :get
-                            :headers {"User-Agent" base-url}}
-     :biff.pipe/catch      :biff.pipe/http})
+    {:biff.fx/http {:url     (lib.content/add-protocol url)
+                    :method  :get
+                    :headers {"User-Agent" base-url}
+                    :throw-exceptions false}
+     :biff.fx/next :add-urls})
 
   :add-urls
-  (fn [{:keys [biff/db session biff.pipe.http/output]}]
-    (let [feed-urls (some->> output
+  (fn [{:keys [biff.fx/http] :as ctx}]
+    (let [feed-urls (some->> http
                              lib.rss/parse-urls
                              (mapv :url)
                              (take 20)
-                             vec)
-          tx (subscribe-feeds-tx db (:uid session) feed-urls)]
+                             vec)]
       (if (empty? feed-urls)
-        (redirect `page-route {:error "invalid-rss-feed" :url (:url output)})
-        {:biff.pipe/next     (into [:biff.pipe/tx] (sync-rss-jobs tx 0))
-         :biff.pipe.tx/input tx
-         :biff.pipe.tx/retry :add-urls ; TODO implement
-         :status             303
-         :headers            {"Location" (href `page-route {:added-feeds (count feed-urls)})}}))))
+        (redirect `page-route {:error "invalid-rss-feed" :url (:url http)})
+        (let [{:keys [sqlite feed-ids]} (subscribe-feeds-tx ctx feed-urls)]
+          [{:biff.fx/sqlite sqlite}
+           {:biff.fx/queue (sync-rss-jobs feed-ids 0)
+            :status 303
+            :headers {"Location" (href `page-route {:added-feeds (count feed-urls)})}}])))))
 
-(defpost add-opml
-  :start
+(fx/defroute add-opml
+  :post
   (fn [{{{:keys [tempfile]} :opml} :params}]
-    {:biff.pipe/next        [:biff.pipe/slurp :end]
-     :biff.pipe.slurp/input tempfile})
+    {:biff.fx/slurp tempfile
+     :biff.fx/next  :end})
 
   :end
-  (fn [{:keys [biff/db session biff.pipe.slurp/output]}]
-    (if-some [urls (not-empty (lib.rss/extract-opml-urls output))]
-      (let [tx (subscribe-feeds-tx db (:uid session) urls)]
-        {:biff.pipe/next     (into [:biff.pipe/tx] (sync-rss-jobs tx 5))
-         :biff.pipe.tx/input tx
-         :biff.pipe.tx/retry :end ; TODO implement
-         :status             303
-         :headers            {"Location" (href `page-route {:added-feeds (count urls)})}})
+  (fn [{:keys [biff.fx/slurp] :as ctx}]
+    (if-some [urls (not-empty (lib.rss/extract-opml-urls slurp))]
+      (let [{:keys [sqlite feed-ids]} (subscribe-feeds-tx ctx urls)]
+        [{:biff.fx/sqlite sqlite}
+         {:biff.fx/queue (sync-rss-jobs feed-ids 5)
+          :status        303
+          :headers       {"Location" (href `page-route {:added-feeds (count urls)})}}])
       (redirect `page-route {:error "invalid-opml-file"}))))
 
-(defget page-route "/subscriptions/add"
+(fx/defroute-pathom page-route "/subscriptions/add"
   [:app.shell/app-shell
-   {(? :user/current) [:xt/id
+   {(? :user/current) [:user/id
                        (? :user/email-username)
                        (? :user/suggested-email-username)]}]
 
+  :get
   (fn [{:biff/keys [domain base-url] :keys [params] :as ctx}
        {:keys [app.shell/app-shell] user :user/current}]
     (app-shell

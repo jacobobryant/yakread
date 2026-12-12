@@ -6,16 +6,17 @@
    [clojure.tools.logging :as log]
    [clojure.tools.namespace.repl :as tn-repl]
    [com.biffweb :as biff]
-   [com.biffweb.migrate.xtdb1 :as migrate.xtdb1]
+   [com.biffweb.sqlite :as biff.sqlite]
    [com.wsscode.pathom3.connect.indexes :as pci]
    [com.wsscode.pathom3.connect.planner :as pcp]
-   [com.yakread.lib.auth :as lib.auth]
    [com.yakread.lib.core :as lib.core]
+   [com.yakread.lib.auth :as lib.auth]
    [com.yakread.lib.email :as lib.email]
-   [com.yakread.lib.jetty :as lib.jetty]
+   [com.yakread.lib.s3 :as lib.s3]
+   [com.yakread.lib.sqlite :as lib.sqlite]
+   [com.yakread.lib.fx :as fx]
    [com.yakread.lib.middleware :as lib.mid]
    [com.yakread.lib.pathom :as lib.pathom]
-   [com.yakread.lib.pipeline :as lib.pipeline]
    [com.yakread.lib.route :as lib.route :refer [href]]
    [com.yakread.lib.smtp :as lib.smtp]
    [com.yakread.lib.spark :as lib.spark]
@@ -24,25 +25,19 @@
    [com.yakread.routes :as routes]
    [com.yakread.smtp :as smtp]
    [com.yakread.util.biff-staging :as biffs]
-   [malli.core :as malli]
-   [malli.experimental.time :as malli.t]
-   [malli.registry :as malr]
-   [malli.util :as malli.u]
    [nrepl.cmdline :as nrepl-cmd]
    [reitit.ring :as reitit-ring]
    [taoensso.telemere :as tel]
    [taoensso.telemere.tools-logging :as tel.tl]
+   [tick.core :as tick]
    [time-literals.read-write :as time-literals])
   (:gen-class))
 
 (def modules
   (concat modules/modules
           [(lib.auth/module
-            #:biff.auth{:app-path "/"
-                        :email-validator lib.auth/email-valid?
-                        :link-expire-minutes (* 60 24 7)
-                        :allowed-redirects #{"/"
-                                             (href routes/for-you)}})]))
+            #:biff.auth{:app-path (href routes/for-you)
+                        :check-state false})]))
 
 (def router (reitit-ring/router
              [["" {:middleware lib.mid/default-site-middleware}
@@ -53,7 +48,8 @@
 (def handler (-> (biff/reitit-handler {:router router})
                  biff/wrap-base-defaults
                  lib.mid/wrap-stripe-event
-                 lib.mid/wrap-monitoring))
+                 lib.mid/wrap-monitoring
+                 lib.mid/wrap-internal-error))
 
 (def static-pages (apply biff/safe-merge (map :static modules)))
 
@@ -73,39 +69,33 @@
   (when-not (:clojure.tools.namespace.reload/error (biff/eval-files! sys))
     (generate-assets! sys)
     ;(test/run-all-tests #"com.yakread.*-test")
-    (time ((requiring-resolve 'com.yakread.lib.test/run-examples!)))
+    (time ((requiring-resolve 'com.yakread.lib.test/run-examples!) {}))
     (log/info :done)))
 
-(def malli-opts
-  {:registry (apply malr/composite-registry
-                    (malli/default-schemas)
-                    (malli.t/schemas)
-                    (malli.u/schemas)
-                    (keep :schema modules))})
+(def columns
+  (apply merge (keep :biff.sqlite/columns modules)))
 
 (def pathom-env (pci/register (->> (mapcat :resolvers modules)
-                                   (concat (biffs/pull-resolvers malli-opts))
+                                   (concat (lib.sqlite/sqlite-resolvers columns))
                                    (mapv lib.pathom/wrap-debug))))
 
 (defn merge-context [{:keys [yakread/model
                              biff/jwt-secret]
                       :as ctx}]
-  (let [;snapshots (biff/index-snapshots ctx)
-        ]
-    (-> ctx
-        (biff/assoc-db)
-        (merge pathom-env
-               (some-> model deref)
-               {:biff/router router
-                :biff.pipe/global-handlers lib.pipeline/global-handlers
-                ;:biff/db (:biff/db snapshots)
-                ;:biff.index/snapshots snapshots
-                :biff/now (java.time.Instant/now)
-                :com.yakread/sign-redirect (fn [url]
-                                             {:redirect url
-                                              :redirect-sig (biffs/signature (jwt-secret) url)})
-                :biff/href-safe (partial lib.route/href-safe ctx)})
-        (pcp/with-plan-cache (atom {})))))
+  (-> ctx
+      (merge pathom-env
+             {:yakread.model/get-candidates (constantly {})
+              :yakread.model/item-candidate-ids #{}}
+             (some-> model deref)
+             {:biff/router router
+              :biff.fx/handlers fx/handlers
+              :biff/now (tick/instant)
+              :com.yakread/sign-redirect (fn [url]
+                                           {:redirect url
+                                            :redirect-sig (biffs/signature (jwt-secret) url)})
+              :biff/href-safe (partial lib.route/href-safe ctx)
+              :biff/query  (partial biff.sqlite/execute ctx)})
+      (pcp/with-plan-cache (atom {}))))
 
 ;; TODO use a lib.pipe thing for this
 (defn- handle-error [{:keys [biff/send-email biff/domain biff.error-reporting/state] :as ctx} signal]
@@ -126,13 +116,36 @@
                                            (assoc :errors errors)
                                            (dissoc :batch))))))]
       (when (not-empty batch)
-        (send-email ctx
-                    {:template :alert
-                     :subject (str domain " error")
-                     :rum [:pre
-                           (str/join "\n\n\n\n"
-                                     (for [error batch]
-                                       ((tel/format-signal-fn {}) error)))]})))))
+        (let [error-text (str/join "\n\n\n\n"
+                                   (for [error batch]
+                                     ((tel/format-signal-fn {}) error)))
+              preview (subs error-text 0 (min 1000 (count error-text)))
+              s3-key (str "errors/" (inst-ms (tick/instant)) ".txt")]
+          (try
+            (lib.s3/request ctx {:config-ns 'yakread.s3.errors
+                                 :key s3-key
+                                 :method "PUT"
+                                 :body error-text
+                                 :headers {"x-amz-acl" "private"
+                                           "content-type" "text/plain"}})
+            (let [url (lib.s3/presigned-url ctx {:config-ns 'yakread.s3.errors
+                                                 :key s3-key
+                                                 :method "GET"
+                                                 :expires-at (tick/>> (tick/instant) (tick/of-days 7))})]
+              (send-email ctx
+                          {:template :alert
+                           :subject (str domain " error")
+                           :text (str "Error preview:\n\n" preview "\n\nView full log: " url)
+                           :rum [:div
+                                 [:p "Preview: " [:code preview]]
+                                 [:p [:a {:href url} "View full error log (expires in 7 days)"]]]}))
+            (catch Exception e
+              ;; Fall back to inline error text if S3 upload fails
+              (send-email ctx
+                          {:template :alert
+                           :subject (str domain " error")
+                           :text error-text
+                           :rum [:pre error-text]}))))))))
 
 (defn use-error-reporting [{:keys [biff.error-reporting/enabled] :as ctx}]
   (if-not enabled
@@ -147,11 +160,10 @@
 (def components
   [biff/use-aero-config
    use-error-reporting
-   biff/use-xt
+   lib.sqlite/use-sqlite
    lib.spark/use-spark
    biff/use-queues
-   biff/use-tx-listener
-   lib.jetty/use-jetty
+   biff/use-jetty
    biff/use-chime
    biff/use-beholder
    lib.smtp/use-server])
@@ -160,12 +172,11 @@
                      :biff/merge-context-fn #'merge-context
                      :biff/after-refresh `start
                      :biff/handler #'handler
-                     :biff/malli-opts (lib.core/->DerefMap #'malli-opts)
+                     :biff.sqlite/columns columns
                      :biff/router router
                      :biff/send-email #'lib.email/send-email
                      :biff.beholder/on-save #'on-save
-                     :biff.pipe/global-handlers lib.pipeline/global-handlers
-                     :biff.xtdb/tx-fns biff/tx-fns
+                     :biff.fx/handlers fx/handlers
                      :com.yakread/home-feed-cache (atom {})
                      lib.pathom/plan-cache-kw (atom {})
                      :biff.smtp/accept? #'smtp/accept?
@@ -202,11 +213,7 @@
   (cld/default-init!)
   (time-literals/print-time-literals-clj!)
   (alter-var-root #'gen/*rnd* (constantly (java.util.Random. (inst-ms (java.time.Instant/now)))))
-  (let [{:keys [biff.nrepl/args biff.xtdb/node]} (start)]
-    (future
-      (biff/catchall-verbose
-       (migrate.xtdb1/export node "storage/migrate-export")
-       (log/info "done exporting")))
+  (let [{:keys [biff.nrepl/args]} (start)]
     (apply nrepl-cmd/-main args)))
 
 (defn refresh []

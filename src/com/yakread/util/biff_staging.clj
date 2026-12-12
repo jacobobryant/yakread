@@ -1,18 +1,18 @@
 (ns com.yakread.util.biff-staging
   (:require
+   [aero.core :as aero]
    [buddy.core.mac :as mac]
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.tools.logging :as log]
    [clojure.tools.namespace.find :as ns-find]
    [com.biffweb :as biff]
-   [com.biffweb.protocols :as biff.proto]
    [com.wsscode.pathom3.connect.operation :as pco]
    [com.wsscode.pathom3.connect.planner :as-alias pcp]
+   [com.wsscode.pathom3.connect.runner :as-alias pcr]
+   [com.yakread.lib.core :as lib.core]
    [malli.core :as malli]
-   [malli.registry :as malr]
-   [xtdb.api :as xt]
-   [aero.core :as aero]))
+   [malli.registry :as malr]))
 
 (defn doc-asts [{:keys [registry] :as malli-opts}]
   (for [schema-k (keys (malr/schemas (:registry malli-opts)))
@@ -28,64 +28,68 @@
                    (contains? (:keys ast) :xt/id))]
     (assoc-in ast [:properties :schema] schema-k)))
 
-(defn field-asts [malli-opts]
+(defn- attr-union [m1 m2]
+  (let [shared-keys (into [] (filter #(contains? m2 %)) (keys m1))]
+    (when-some [conflicting-attr (first (filter #(not= (m1 %) (m2 %)) shared-keys))]
+      (throw (ex-info "An attribute has a conflicting definition"
+                      {:attr conflicting-attr
+                       :definition-1 (m1 conflicting-attr)
+                       :definition-2 (m2 conflicting-attr)})))
+    (merge m1 m2)))
+
+(defn table-ast? [ast]
+  (and (= :map (:type ast))
+       (contains? (:keys ast) :xt/id)))
+
+(defn deref-ast [schema malli-opts]
+  (some-> (biff/catchall (malli/deref-recursive schema malli-opts))
+          malli/ast))
+
+(defn table-asts [schema malli-opts]
+  (->> (deref-ast schema malli-opts)
+       (tree-seq (constantly true) :children)
+       (filterv table-ast?)))
+
+;; rename to column info, or refactor to be more general
+(defn schema-info [malli-opts]
   (into {}
-        (for [ast (doc-asts malli-opts)
-              [k m] (:keys ast)]
-          [k m])))
+        (keep (fn [schema-k]
+                (let [attrs (->> (table-asts schema-k malli-opts)
+                                 (mapv :keys)
+                                 (reduce attr-union {}))]
+                  (when (not-empty attrs)
+                    [schema-k attrs]))))
+        (keys (malr/schemas (:registry malli-opts)))))
 
-(def schema-info
-  (memoize
-   (fn [malli-opts]
-     (let [asts      (doc-asts malli-opts)
-           all-attrs (->> asts
-                          (mapcat (comp keys :keys))
-                          set)
-           ref-attrs (->> asts
-                          (mapcat :keys)
-                          (keep (fn [[k {:keys [properties]}]]
-                                  (when (:biff/ref properties)
-                                    k)))
-                          set)]
-       {:all-attrs all-attrs
-        :ref-attrs ref-attrs}))))
+(defn field-asts [malli-opts]
+  (apply merge (vals (schema-info malli-opts))))
 
-(defn joinify [malli-opts doc]
-  (let [{:keys [ref-attrs]} (schema-info malli-opts)]
-    (->> (keys doc)
-         (filterv ref-attrs)
-         (reduce (fn [doc k]
-                   (update doc k #(hash-map :xt/id %)))
-                 doc))))
+(defn- expects [env]
+  (-> env
+      ::pcp/node
+      ::pcp/expects
+      keys
+      vec))
 
-(defn pull-resolvers [malli-opts]
-  (let [{:keys [all-attrs ref-attrs]} (schema-info malli-opts)]
-    (concat
-     [(pco/resolver `entity-resolver
-                    {::pco/input [:xt/id]
-                     ::pco/output (vec (for [k all-attrs]
-                                         (if (ref-attrs k)
-                                           {k [:xt/id]}
-                                           k)))}
-                    (fn [{:keys [biff/db]} {:keys [xt/id]}]
-                      (joinify malli-opts (xt/entity db id))))]
-     (for [attr ref-attrs
-           :let [attr (keyword (namespace attr) (str "_" (name attr)))]]
-       (pco/resolver (symbol (subs (str attr) 1))
-                     {::pco/input [:xt/id]
-                      ::pco/output [{attr [:xt/id]}]}
-                     (fn [{:keys [biff/db]} {:keys [xt/id]}]
-                       (update (xt/pull db [{attr [:xt/id]}] id)
-                               attr
-                               vec)))))))
-
-;; TODO maybe use this somewhere
-(defn wrap-db-with-index [handler]
-  (fn [{:keys [biff/db] :as ctx}]
-    (if (satisfies? biff.proto/IndexDatasource db)
-      (handler ctx)
-      (with-open [db (biff/open-db-with-index ctx)]
-        (handler (assoc ctx :biff/db db))))))
+;; TODO see if we can infer this more intelligently
+(def schema-whitelist
+  #{:feed
+    :ad-credit
+    :bulk-send
+    :mv-sub
+    :user-item
+    :sub
+    :digest-item
+    :item
+    :mv-user
+    :digest
+    :reclist
+    :ad-click
+    :deleted-user
+    :redirect
+    :ad
+    :user
+    :skip})
 
 (defn- find-modules [search-dirs]
   (->> search-dirs
@@ -117,8 +121,9 @@
 (defn base64-url-decode [s]
   (.decode (java.util.Base64/getUrlDecoder) s))
 
-(defn signature [secret s]
+(defn signature
   "Returns the hmac-sha1 as base64"
+  [secret s]
   (-> (mac/hash s {:key secret :alg :hmac+sha256})
       base64-url-encode))
 

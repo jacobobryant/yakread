@@ -5,87 +5,264 @@
  :tests
  [{:eval (export-user-data {:biff/job {:user/id "abc123"}} :start),
    :result
-   {:biff.pipe/next
-    [{:biff.pipe/current :biff.pipe/pathom,
-      :biff.pipe.pathom/entity {:user/id "abc123"},
-      :biff.pipe.pathom/query
-      [:user/id
-       :user/email
-       :user/timezone
-       :user.export/feed-subs
-       :user.export/bookmarks
-       :user.export/favorites]}
-     :biff.pipe/temp-dir
-     :upload]}}
+   {:biff.fx/pathom
+    {:entity {:user/id "abc123"},
+     :query
+     [:user/id
+      :user/email
+      :user/timezone
+      :user.export/feed-subs
+      :user.export/bookmarks
+      :user.export/favorites]},
+    :biff.fx/temp-dir {},
+    :biff.fx/next :upload}}
   _
   {:eval
    (export-user-data
     {:biff/now (t/instant 2000),
-     :biff.pipe.pathom/output
+     :biff.fx/pathom
      {:user/id "abc123",
       :user/email "hello@example.com",
       :user/timezone "America/Denver",
       :user.export/feed-subs "feed-subs",
       :user.export/bookmarks "bookmarks",
       :user.export/favorites "favorites"},
-     :biff.pipe.temp-dir/path "/tmp/dir"}
+     :biff.fx/temp-dir "/tmp/dir"}
     :upload),
    :result
-   {:biff.pipe/next
-    ({:biff.pipe/current :biff.pipe/write,
-      :biff.pipe.write/file
-      #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123/feed-subscriptions.opml",
-      :biff.pipe.write/content "feed-subs"}
-     {:biff.pipe/current :biff.pipe/write,
-      :biff.pipe.write/file
-      #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123/bookmarks.csv",
-      :biff.pipe.write/content "bookmarks"}
-     {:biff.pipe/current :biff.pipe/write,
-      :biff.pipe.write/file
-      #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123/favorites.csv",
-      :biff.pipe.write/content "favorites"}
-     {:biff.pipe/current :biff.pipe/shell,
-      :biff.pipe.shell/args
-      ["zip"
-       "-r"
-       "yakread-export-1999-12-31-946684800000-abc123.zip"
-       "yakread-export-1999-12-31-946684800000-abc123"
-       :dir
-       "/tmp/dir"]}
-     {:biff.pipe/current :biff.pipe/delete-files,
-      :biff.pipe.delete-files/path
-      #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123"}
-     {:biff.pipe/current :biff.pipe/s3,
-      :biff.pipe.s3/input
-      {:key "yakread-export-1999-12-31-946684800000-abc123.zip",
-       :config-ns yakread.s3.export,
-       :method "PUT",
-       :body
-       #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123.zip",
-       :headers
-       {"x-amz-acl" "private", "content-type" "application/zip"}}}
-     {:biff.pipe/current :biff.pipe/delete-files,
-      :biff.pipe.delete-files/path
-      "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123.zip"}
-     {:biff.pipe/current :biff.pipe.s3/presigned-url,
-      :biff.pipe.s3.presigned-url/input
-      {:key "yakread-export-1999-12-31-946684800000-abc123.zip",
-       :config-ns yakread.s3.export,
-       :method "GET",
-       :expires-at #time/instant "2000-01-08T00:00:00Z"}}
-     :send),
-    :com.yakread.work.account/email "hello@example.com"}}
+   [{:biff.fx/write
+     ({:file
+       #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123/feed-subscriptions.opml",
+       :content "feed-subs"}
+      {:file
+       #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123/bookmarks.csv",
+       :content "bookmarks"}
+      {:file
+       #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123/favorites.csv",
+       :content "favorites"})}
+    {:biff.fx/shell
+     ["zip"
+      "-r"
+      "yakread-export-1999-12-31-946684800000-abc123.zip"
+      "yakread-export-1999-12-31-946684800000-abc123"
+      :dir
+      "/tmp/dir"]}
+    {:biff.fx/delete-files
+     #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123"}
+    {:biff.fx/s3
+     {:config-ns yakread.s3.export,
+      :key "yakread-export-1999-12-31-946684800000-abc123.zip",
+      :method "PUT",
+      :body
+      #biff/file "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123.zip",
+      :headers
+      {"x-amz-acl" "private", "content-type" "application/zip"}}}
+    {:biff.fx/delete-files
+     "/tmp/dir/yakread-export-1999-12-31-946684800000-abc123.zip"}
+    {:biff.fx/s3-presigned-url
+     {:config-ns yakread.s3.export,
+      :key "yakread-export-1999-12-31-946684800000-abc123.zip",
+      :method "GET",
+      :expires-at #time/instant "2000-01-08T00:00:00Z"}}
+    {:biff.fx/next :send,
+     :com.yakread.work.account/email "hello@example.com"}]}
   _
   {:eval
    (export-user-data
-    {:biff.pipe.s3.presigned-url/output "example.com",
+    {:biff.fx/s3-presigned-url "example.com",
      :com.yakread.work.account/email "hello@example.com"}
     :send),
    :result
-   {:biff.pipe/next
-    [{:biff.pipe/current :biff.pipe/email,
-      :biff.pipe.email/input
-      {:template :export,
-       :to "hello@example.com",
-       :download-url "example.com"}}]}}
+   {:biff.fx/email
+    {:template :export,
+     :to "hello@example.com",
+     :download-url "example.com"}}}
+  _
+  {:doc "delete-account: start state queries user data",
+   :eval (delete-account {:biff/job {:user/id "user123"}} :start),
+   :result
+   {:biff.fx/pathom
+    {:entity {:user/id "user123"},
+     :query
+     [:user/id
+      (:user/email-username
+       {:com.wsscode.pathom3.connect.operation/optional? true})
+      {(:user/subscriptions
+        {:com.wsscode.pathom3.connect.operation/optional? true})
+       [:sub/id
+        (:sub/feed-id
+         {:com.wsscode.pathom3.connect.operation/optional? true})]}
+      {(:user/ad
+        {:com.wsscode.pathom3.connect.operation/optional? true})
+       [:ad/id
+        (:ad/customer-id
+         {:com.wsscode.pathom3.connect.operation/optional? true})]}
+      (:user/customer-id
+       {:com.wsscode.pathom3.connect.operation/optional? true})]},
+    :biff.fx/next :delete}}
+  _
+  {:doc "delete-account: delete state with user and ad customer ids",
+   :eval
+   (delete-account
+    {:biff.fx/pathom
+     {:user/id "user123",
+      :user/customer-id "cus_user123",
+      :user/subscriptions
+      [{:sub/id "sub1", :sub/feed-id "feed1"}
+       {:sub/id "sub2", :sub/feed-id nil}],
+      :user/ad {:ad/id "ad1", :ad/customer-id "cus_ad123"},
+      :user/email-username "user@example.com"},
+     :biff/secret {:stripe/api-key "sk_test_123"}}
+    :delete),
+   :result
+   [{:biff.fx/http
+     ({:method :delete,
+       :url "https://api.stripe.com/v1/customers/cus_user123",
+       :basic-auth ["sk_test_123"],
+       :socket-timeout 10000,
+       :connection-timeout 10000}
+      {:method :delete,
+       :url "https://api.stripe.com/v1/customers/cus_ad123",
+       :basic-auth ["sk_test_123"],
+       :socket-timeout 10000,
+       :connection-timeout 10000})}
+    {:biff.fx/sqlite
+     ({:delete-from :sub, :where [:= :sub/id "sub1"]}
+      {:delete-from :ad, :where [:= :ad/id "ad1"]}
+      {:delete-from :user, :where [:= :user/id "user123"]}
+      {:insert-into :deleted-user,
+       :values
+       [{:deleted-user/id #uuid "bb20b45f-d4d9-5138-3d93-cb799b3970be",
+         :deleted-user/email-username-hash
+         "b4c9a289323b21a01c3e940f150eb9b8c542587f1abfd8f0e1cc1ffc5e475514"}]}),
+     :biff.fx/next :delete-email-batch}]}
+  _
+  {:doc "delete-account: delete state with only user customer id",
+   :eval
+   (delete-account
+    {:biff.fx/pathom
+     {:user/id "user123",
+      :user/customer-id "cus_user123",
+      :user/subscriptions [],
+      :user/ad nil,
+      :user/email-username nil},
+     :biff/secret {:stripe/api-key "sk_test_123"}}
+    :delete),
+   :result
+   [{:biff.fx/http
+     ({:method :delete,
+       :url "https://api.stripe.com/v1/customers/cus_user123",
+       :basic-auth ["sk_test_123"],
+       :socket-timeout 10000,
+       :connection-timeout 10000})}
+    {:biff.fx/sqlite
+     ({:delete-from :user, :where [:= :user/id "user123"]}),
+     :biff.fx/next :delete-email-batch}]}
+  _
+  {:doc "delete-account: delete state with no customer ids",
+   :eval
+   (delete-account
+    {:biff.fx/pathom
+     {:user/id "user123",
+      :user/customer-id nil,
+      :user/subscriptions [],
+      :user/ad nil,
+      :user/email-username nil},
+     :biff/secret {}}
+    :delete),
+   :result
+   [{:biff.fx/http ()}
+    {:biff.fx/sqlite
+     ({:delete-from :user, :where [:= :user/id "user123"]}),
+     :biff.fx/next :delete-email-batch}]}
+  _
+  {:doc "delete-account: delete-email-batch with no emails",
+   :eval
+   (delete-account
+    {:biff/query nil,
+     :biff/job {:user/id "user123"},
+     :session {:uid "user123"},
+     :com.yakread.work.account/email-ids []}
+    :delete-email-batch),
+   :result nil}
+  _
+  {:doc "delete-account: delete-email-batch with email items",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:item
+      [{:item/id (t/uuid 2),
+        :item/content-key (t/uuid 20),
+        :item/email-raw-content-key (t/uuid 21)}
+       {:item/id (t/uuid 3), :item/content-key (t/uuid 30)}]}]
+    (delete-account
+     (merge
+      ctx
+      {:biff/job {:user/id (t/uuid 10)},
+       :session {:uid (t/uuid 10)},
+       :com.yakread.work.account/email-ids [(t/uuid 2) (t/uuid 3)]})
+     :delete-email-batch)),
+   :result
+   [{:biff.fx/s3
+     ({:key "00200000-0000-0000-0000-000000000020",
+       :config-ns yakread.s3.content,
+       :method "DELETE"}
+      {:key "00210000-0000-0000-0000-000000000021",
+       :config-ns yakread.s3.emails,
+       :method "DELETE"}
+      {:key "00300000-0000-0000-0000-000000000030",
+       :config-ns yakread.s3.content,
+       :method "DELETE"})}
+    {:biff.fx/sqlite
+     [{:delete-from :item,
+       :where
+       [:in
+        :item/id
+        [#uuid "00020000-0000-0000-0000-000000000002"
+         #uuid "00030000-0000-0000-0000-000000000003"]]}]}
+    {:biff.fx/next :delete-email-batch,
+     :com.yakread.work.account/email-ids ()}]}
+  _
+  {:doc
+   "delete-account: delete-email-batch queries email items from SQL when email-ids not set",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:sub
+      [{:sub/id (t/uuid 1),
+        :sub/user-id (t/uuid 10),
+        :sub/email-from "sender@example.com"}],
+      :item
+      [{:item/id (t/uuid 2),
+        :item/email-sub-id (t/uuid 1),
+        :item/content-key (t/uuid 20),
+        :item/email-raw-content-key (t/uuid 21)}
+       {:item/id (t/uuid 3),
+        :item/email-sub-id (t/uuid 1),
+        :item/content-key (t/uuid 30)}]}]
+    (delete-account
+     (merge
+      ctx
+      {:biff/job {:user/id (t/uuid 10)}, :session {:uid (t/uuid 10)}})
+     :delete-email-batch)),
+   :result
+   [{:biff.fx/s3
+     ({:key "00200000-0000-0000-0000-000000000020",
+       :config-ns yakread.s3.content,
+       :method "DELETE"}
+      {:key "00210000-0000-0000-0000-000000000021",
+       :config-ns yakread.s3.emails,
+       :method "DELETE"}
+      {:key "00300000-0000-0000-0000-000000000030",
+       :config-ns yakread.s3.content,
+       :method "DELETE"})}
+    {:biff.fx/sqlite
+     [{:delete-from :item,
+       :where
+       [:in
+        :item/id
+        [#uuid "00020000-0000-0000-0000-000000000002"
+         #uuid "00030000-0000-0000-0000-000000000003"]]}]}
+    {:biff.fx/next :delete-email-batch,
+     :com.yakread.work.account/email-ids ()}]}
   _]}

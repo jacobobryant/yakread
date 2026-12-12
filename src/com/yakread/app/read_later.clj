@@ -1,8 +1,9 @@
 (ns com.yakread.app.read-later
   (:require
    [com.wsscode.pathom3.connect.operation :as pco :refer [?]]
+   [com.yakread.lib.fx :as fx]
    [com.yakread.lib.middleware :as lib.mid]
-   [com.yakread.lib.route :as lib.route :refer [defget href]]
+   [com.yakread.lib.route :as lib.route :refer [href]]
    [com.yakread.lib.ui :as ui]
    [com.yakread.routes :as routes]))
 
@@ -12,22 +13,41 @@
                         :btn-label "Add bookmarks"
                         :btn-href (href routes/add-bookmark-page)}))
 
-(defget page-content "/read-later/content"
+(fx/defroute-pathom page-content "/read-later/content"
   [{:session/user
     [{:user/bookmarks [:item/id
                        :item/ui-small-card
-                       {:item/user-item [:user-item/bookmarked-at]}]}]}]
-  (fn [_ {{:user/keys [bookmarks]} :session/user}]
-    (if (empty? bookmarks)
-      (empty-state)
-      (ui/card-grid
-       {:ui/cols 4}
-       (->> bookmarks
-            (sort-by (comp :user-item/bookmarked-at :item/user-item) #(compare %2 %1))
-            (mapv :item/ui-small-card))))))
+                       {:item/user-item [:user-item/bookmarked-at]}]}
+     :user/more-bookmarks]}]
 
-(defget page "/read-later"
+  :get
+  (fn [{:keys [params]} {{:user/keys [bookmarks more-bookmarks]} :session/user}]
+    (cond
+      (not-empty bookmarks)
+      [:<>
+      (ui/card-grid
+        {:ui/cols 4}
+        (->> bookmarks
+             (sort-by (comp :user-item/bookmarked-at :item/user-item) #(compare %2 %1))
+             (mapv :item/ui-small-card)))
+       (when more-bookmarks
+         [:<>
+          [:.h-4]
+          (ui/lazy-load-spaced
+           (href page-content {:pathom-params
+                               {:user/bookmarks
+                                {:before (get-in (peek bookmarks)
+                                                 [:item/user-item :user-item/bookmarked-at])}}}))])]
+
+      (nil? (get-in params [:pathom-params :user/bookmarks]))
+      (empty-state)
+
+      :else [:<>])))
+
+(fx/defroute-pathom page "/read-later"
   [:app.shell/app-shell (? :user/current)]
+
+  :get
   (fn [_ {:keys [app.shell/app-shell] user :user/current}]
     (app-shell
      {:wide true}

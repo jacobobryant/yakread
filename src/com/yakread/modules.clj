@@ -6,9 +6,13 @@
   [com.yakread.app.admin.advertise]
   [com.yakread.app.admin.dashboard]
   [com.yakread.app.admin.digest]
+  [com.yakread.app.admin.digest-trigger]
   [com.yakread.app.admin.discover]
+  [com.yakread.app.admin.email-test]
+  [com.yakread.app.admin.impersonate]
   [com.yakread.app.admin.infer-email-url]
   [com.yakread.app.admin.monitor]
+  [com.yakread.app.admin.rss-test]
   [com.yakread.app.advertise]
   [com.yakread.app.favorites]
   [com.yakread.app.favorites.add]
@@ -41,7 +45,6 @@
   [com.yakread.ui-components.shell]
   [com.yakread.work.account]
   [com.yakread.work.digest]
-  [com.yakread.work.materialized-views]
   [com.yakread.work.subscription]
   [com.yakread.work.train]))
 
@@ -51,9 +54,13 @@
   com.yakread.app.admin.advertise/module
   com.yakread.app.admin.dashboard/module
   com.yakread.app.admin.digest/module
+  com.yakread.app.admin.digest-trigger/module
   com.yakread.app.admin.discover/module
+  com.yakread.app.admin.email-test/module
+  com.yakread.app.admin.impersonate/module
   com.yakread.app.admin.infer-email-url/module
   com.yakread.app.admin.monitor/module
+  com.yakread.app.admin.rss-test/module
   com.yakread.app.advertise/module
   com.yakread.app.favorites/module
   com.yakread.app.favorites.add/module
@@ -86,6 +93,5 @@
   com.yakread.ui-components.shell/module
   com.yakread.work.account/module
   com.yakread.work.digest/module
-  com.yakread.work.materialized-views/module
   com.yakread.work.subscription/module
   com.yakread.work.train/module])

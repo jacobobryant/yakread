@@ -1,259 +1,290 @@
 (ns com.yakread.model.subscription
   (:require
-   [clojure.set :as set]
    [clojure.string :as str]
-   [com.biffweb :as biff :refer [q]]
    [com.wsscode.pathom3.connect.operation :as pco :refer [? defresolver]]
    [com.yakread.lib.core :as lib.core]
-   [com.yakread.lib.item :as lib.item]
-   [com.yakread.lib.serialize :as lib.serialize]
-   [com.yakread.lib.user-item :as lib.user-item]
-   [com.yakread.util.biff-staging :as biffs]
-   [xtdb.api :as xt]))
+   [com.yakread.lib.serialize :as lib.serialize]))
 
-(defresolver user-subs [{:keys [biff/db]} {:keys [user/id]}]
+(defresolver user-subs [{:biff/keys [query]} {:keys [user/id]}]
   #::pco{:output [{:user/subscriptions [:sub/id]}
                   {:user/unsubscribed [:sub/id]}]}
-  (as-> id $
-    (q db
-       '{:find [sub t]
-         :in [user]
-         :where [[sub :sub/user user]
-                 [(get-attr sub :sub.email/unsubscribed-at nil) [t ...]]]}
-       $)
-    (group-by (comp some? second) $)
-    (update-vals $ #(mapv (fn [[id _]] {:sub/id id}) %))
-    (merge {true [] false []} $)
-    (set/rename-keys $ {false :user/subscriptions true :user/unsubscribed})))
+  (let [{subbed false
+         unsubbed true} (->> (query {:select [:sub/id :sub/email-unsubscribed-at]
+                                     :from :sub
+                                     :where [:= :sub/user-id id]})
+                             (group-by (comp some? :sub/email-unsubscribed-at)))]
+    {:user/subscriptions (mapv #(select-keys % [:sub/id]) (or subbed []))
+     :user/unsubscribed (mapv #(select-keys % [:sub/id]) (or unsubbed []))}))
 
-(defresolver email-title [{:keys [sub.email/from]}]
-  {:sub/title (str/replace from #"\s<.*>" "")})
+(defresolver email-title [{:keys [sub/email-from]}]
+  #::pco{:input [:sub/email-from]}
+  {:sub/title (str/replace email-from #"\s<.*>" "")})
 
-(defresolver feed-sub-title [{:keys [sub.feed/feed]}]
-  #::pco{:input [{:sub.feed/feed [:feed/title]}]}
-  {:sub/title (:feed/title feed)})
+(defresolver feed-sub-title [{:keys [sub/feed]}]
+  {::pco/input [{:sub/feed [(? :feed/title)
+                            :feed/url]}]}
+  {:sub/title ((some-fn :feed/title :feed/url) feed)})
 
-(defresolver email-subtitle [{:keys [sub.email/latest-item]}]
-  {::pco/input [{:sub.email/latest-item [:item.email/reply-to]}]}
-  {:sub/subtitle (:item.email/reply-to latest-item)})
+(defresolver email-subtitle [{:biff/keys [query]} {:sub/keys [id record-type]}]
+  {::pco/input [:sub/id :sub/record-type]
+   ::pco/output [:sub/subtitle]}
+  (when (= record-type :sub.record-type/email)
+    (when-some [{:item/keys [email-reply-to]}
+                (first (query {:select :item/email-reply-to
+                               :from :item
+                               :where [:= :item/email-sub-id id]
+                               :order-by [[:item/ingested-at :desc]]
+                               :limit 1}))]
+      {:sub/subtitle email-reply-to})))
 
-(defresolver feed-sub-subtitle [{:keys [sub.feed/feed]}]
-  #::pco{:input [{:sub.feed/feed [:feed/url]}]}
+(defresolver feed-sub-subtitle [{:keys [sub/feed]}]
+  #::pco{:input [{:sub/feed [:feed/url]}]}
   {:sub/subtitle (:feed/url feed)})
 
-(defresolver latest-email-item [{:keys [biff/db]} {:sub/keys [doc-type id]}]
-  {::pco/output [{:sub.email/latest-item [:item/id]}]}
-  (when (= doc-type :sub/email)
-    {:sub.email/latest-item
-     {:item/id (ffirst (q db
-                          '{:find [item t]
-                            :in [sub]
-                            :order-by [[t :desc]]
-                            :limit 1
-                            :where [[item :item.email/sub sub]
-                                    [item :item/ingested-at t]]}
-                          id))}}))
+(defresolver latest-email-item [{:biff/keys [query]} {:sub/keys [record-type id]}]
+  {::pco/input [:sub/id :sub/record-type]
+   ::pco/output [{:sub/latest-item [:item/id]}]}
+  (when (= record-type :sub.record-type/email)
+    (when-some [item (first (query {:select :item/id
+                                    :from :item
+                                    :where [:= :item/email-sub-id id]
+                                    :order-by [[:item/ingested-at :desc]]
+                                    :limit 1}))]
+      {:sub/latest-item item})))
 
 (defresolver sub-id->xt-id [{:keys [sub/id]}]
   {:xt/id id})
 
-(defresolver sub-info [{:keys [xt/id sub/user sub.feed/feed sub.email/from]}]
-  #::pco{:input [:xt/id
-                 :sub/user
-                 (? :sub.feed/feed)
-                 (? :sub.email/from)]
-         :output [:sub/id
-                  :sub/source-id
-                  :sub/doc-type]}
-  (if from
-    {:sub/id id
-     :sub/source-id id
-     :sub/doc-type :sub/email}
-    {:sub/id id
-     :sub/source-id (:xt/id feed)
-     :sub/doc-type :sub/feed}))
+(defn- record-type->source-key [record-type]
+  (case record-type
+    :sub.record-type/email :item/email-sub-id
+    :sub.record-type/feed :item/feed-id))
 
-(defresolver unread [{:keys [biff/db]} {:sub/keys [user source-id]}]
-  {:sub/unread
-   (let [total (or (biff/index-get db :unread source-id) 0)
-         _read (or (biff/index-get db :unread [(:xt/id user) source-id]) 0)
-         unread (- total _read)]
-     unread)})
+(defn- sub-source-id
+  "For feed subs, the source-id is the feed-id.
+   For email subs, the source-id is the sub-id."
+  [{:sub/keys [record-type id feed-id]}]
+  (case record-type
+    :sub.record-type/feed feed-id
+    :sub.record-type/email id))
 
-(defresolver published-at [{:keys [biff/db]} {:keys [sub/source-id]}]
-  {::pco/output [:sub/published-at]}
-  (when-some [published-at (biff/index-get db :last-published source-id)]
-    {:sub/published-at published-at}))
+(defn- row-source-id
+  "Extract the source-id from a query result row."
+  [row]
+  (or (:item/email-sub-id row) (:item/feed-id row)))
 
-(defresolver items [{:keys [biff/db]} subscriptions]
-  {::pco/input [:sub/source-id
-                :sub/doc-type]
-   ::pco/output [{:sub/items [:xt/id]}]
+(defresolver total [{:biff/keys [query]} inputs]
+  {::pco/input [:sub/id :sub/record-type (? :sub/feed-id)]
+   ::pco/output [:sub/total]
    ::pco/batch? true}
-  (let [{feed-subs :sub/feed
-         email-subs :sub/email} (group-by :sub/doc-type subscriptions)
-        feed-source->items (->> (q db
-                                   '{:find [source item]
-                                     :in [[source ...]]
-                                     :where [[item :item.feed/feed source]]
-                                     :timeout 240000}
-                                   (mapv :sub/source-id feed-subs))
-                                (lib.core/group-by-to first #(array-map :xt/id (second %))))
-        email-source->items (->> (q db
-                                    '{:find [source item]
-                                      :in [[source ...]]
-                                      :where [[item :item.email/sub source]]
-                                      :timeout 240000}
-                                    (mapv :sub/source-id email-subs))
-                                 (lib.core/group-by-to first #(array-map :xt/id (second %))))
-        doc-type->source->items {:sub/email email-source->items
-                                 :sub/feed feed-source->items}]
-    (mapv (fn [{:sub/keys [source-id doc-type] :as sub}]
-            (merge sub
-                   {:sub/items (get-in doc-type->source->items [doc-type source-id] [])}))
-          subscriptions)))
+  (let [source->sub-id (into {} (map (juxt sub-source-id :sub/id)) inputs)
+        results (->> (into []
+                           cat
+                           (for [[record-type subs*] (group-by :sub/record-type inputs)
+                                 :let [source-key (record-type->source-key record-type)
+                                       source-ids (mapv sub-source-id subs*)]]
+                             (query {:select [source-key
+                                              [:%count.* :sub/total]]
+                                     :from :item
+                                     :where [:in source-key source-ids]
+                                     :group-by source-key})))
+                     (mapv (fn [row]
+                             {:sub/id (source->sub-id (row-source-id row))
+                              :sub/total (:sub/total row)})))]
+    (lib.core/restore-order inputs
+                            :sub/id
+                            results
+                            (fn [{:keys [sub/id]}]
+                              {:sub/id id
+                               :sub/total 0}))))
 
-(defresolver latest-item [{:keys [biff/db]} {:sub/keys [source-id doc-type]}]
-  {::pco/output [{:sub/latest-item [:xt/id]}]}
-  (when-some [id (ffirst
-                  (q db
-                     {:find '[item t]
-                      :in '[source]
-                      :where [['item
-                               (case doc-type
-                                 :sub/feed :item.feed/feed
-                                 :sub/email :item.email/sub)
-                               'source]
-                              '[item :item/ingested-at t]]
-                      :order-by '[[t :desc]]
-                      :limit 1}
-                     source-id))]
-    {:sub/latest-item {:xt/id id}}))
+(defresolver items-read [{:biff/keys [query]} inputs]
+  {::pco/input [:sub/id :sub/user-id :sub/record-type (? :sub/feed-id)]
+   ::pco/output [:sub/items-read]
+   ::pco/batch? true}
+  (let [source->sub-id (into {} (map (juxt sub-source-id :sub/id)) inputs)
+        results (->> (into []
+                           cat
+                           (for [[user-id subs-by-user] (group-by :sub/user-id inputs)
+                                 [record-type subs*] (group-by :sub/record-type subs-by-user)
+                                 :let [source-key (record-type->source-key record-type)
+                                       source-ids (mapv sub-source-id subs*)]]
+                             (query {:select [source-key
+                                              [[:count :user-item/id] :sub/items-read]]
+                                     :from :user-item
+                                     :join [:item [:= :item/id :user-item/item-id]]
+                                     :where [:and
+                                             [:= :user-item/user-id user-id]
+                                             [:in source-key source-ids]
+                                             [:is-not [:coalesce
+                                                       :user-item/viewed-at
+                                                       :user-item/skipped-at
+                                                       :user-item/favorited-at
+                                                       :user-item/disliked-at
+                                                       :user-item/reported-at]
+                                              nil]]
+                                     :group-by [source-key]})))
+                     (mapv (fn [row]
+                             {:sub/id (source->sub-id (row-source-id row))
+                              :sub/items-read (:sub/items-read row)})))]
+    (lib.core/restore-order inputs
+                            :sub/id
+                            results
+                            (fn [{:keys [sub/id]}]
+                              {:sub/id id
+                               :sub/items-read 0}))))
 
-(defresolver from-params [{:keys [biff/db biff/malli-opts session path-params params]} _]
-  #::pco{:output [{:params/sub [:xt/id]}]}
+(defresolver items-unread [{:sub/keys [total items-read]}]
+  {:sub/items-unread (- total items-read)
+   ;; for backwards compat
+   :sub/unread (- total items-read)})
+
+(defresolver published-at [{:biff/keys [query]} inputs]
+  {::pco/input [:sub/id :sub/record-type :sub/created-at (? :sub/feed-id)]
+   ::pco/output [:sub/published-at]
+   ::pco/batch? true}
+  (let [source->sub-id (into {} (map (juxt sub-source-id :sub/id)) inputs)
+        results (->> (into []
+                           cat
+                           (for [[record-type subs*] (group-by :sub/record-type inputs)
+                                 :let [source-key (record-type->source-key record-type)
+                                       source-ids (mapv sub-source-id subs*)]]
+                             (query {:select [source-key
+                                              [[:max [:coalesce :item/published-at :item/ingested-at]]
+                                               :item/published-at]]
+                                     :from :item
+                                     :where [:in source-key source-ids]
+                                     :group-by source-key})))
+                     (mapv (fn [row]
+                             {:sub/id (source->sub-id (row-source-id row))
+                              :sub/published-at (:item/published-at row)})))]
+    (lib.core/restore-order inputs
+                            :sub/id
+                            results
+                            (fn [{:sub/keys [id created-at]}]
+                              {:sub/id id
+                               :sub/published-at created-at}))))
+
+(defresolver items [{:biff/keys [query]} inputs]
+  {::pco/input [:sub/id :sub/record-type (? :sub/feed-id)]
+   ::pco/output [{:sub/items [:item/id]}]
+   ::pco/batch? true}
+  (let [source->sub-id (into {} (map (juxt sub-source-id :sub/id)) inputs)
+        results (->> (into []
+                           cat
+                           (for [[record-type subs*] (group-by :sub/record-type inputs)
+                                 :let [source-key (record-type->source-key record-type)
+                                       source-ids (mapv sub-source-id subs*)]]
+                             (query {:select [source-key
+                                              :item/id]
+                                     :from :item
+                                     :where [:in source-key source-ids]})))
+                     (group-by (comp source->sub-id row-source-id))
+                     (mapv (fn [[sub-id items]]
+                             {:sub/id sub-id
+                              :sub/items (mapv #(select-keys % [:item/id]) items)})))]
+    (lib.core/restore-order inputs
+                            :sub/id
+                            results
+                            (fn [{:keys [sub/id]}]
+                              {:sub/id id
+                               :sub/items []}))))
+
+(defresolver latest-item [{:biff/keys [query]} inputs]
+  {::pco/input [:sub/id :sub/record-type :sub/published-at (? :sub/feed-id)]
+   ::pco/output [{:sub/latest-item [:item/id]}]
+   ::pco/batch? true}
+  (let [source->sub-id (into {} (map (juxt sub-source-id :sub/id)) inputs)
+        results (->> (into []
+                           cat
+                           (for [[record-type subs*] (group-by :sub/record-type inputs)
+                                 :let [source-key (record-type->source-key record-type)]]
+                             (query {:select [source-key
+                                              :item/id]
+                                     :from :item
+                                     :where [:in
+                                             [:composite source-key [:coalesce
+                                                                     :item/published-at
+                                                                     :item/ingested-at]]
+                                             (for [sub subs*]
+                                               [:composite (sub-source-id sub) (:sub/published-at sub)])]})))
+                     (mapv (fn [row]
+                             {:sub/id (source->sub-id (row-source-id row))
+                              :sub/latest-item {:item/id (:item/id row)}})))]
+    (lib.core/restore-order inputs
+                            :sub/id
+                            results)))
+
+(defresolver from-params [{:biff/keys [query] :keys [session path-params params]} _]
+  {::pco/output [{:params/sub [:sub/id :sub/user-id]}]}
   (let [sub-id (or (:sub/id params)
                    (lib.serialize/url->uuid (:sub-id path-params)))
-        sub (when (some? sub-id)
-              (xt/entity db sub-id))]
-    (when (and sub (= (:uid session) (:sub/user sub)))
-      {:params/sub (biffs/joinify @malli-opts sub)})))
+        [sub] (when (some? sub-id)
+                (query {:select [:sub/id :sub/user-id]
+                        :from :sub
+                        :where [:= :sub/id sub-id]}))]
+    (when (and sub (= (:uid session) (:sub/user-id sub)))
+      {:params/sub sub})))
 
-(defresolver params-checked [{:keys [biff/db biff/malli-opts session form-params params]} _]
+;; TODO turn from-params into a batch resolver and delete this
+(defresolver params-checked [{:biff/keys [query] :keys [session params]} _]
   #::pco{:output [{:params.checked/subscriptions [:sub/id]}]}
-  (let [subs* (mapv #(some->> % name parse-uuid (xt/entity db))
-                    (keys (:subs params)))]
-    (when (every? #(= (:uid session) (:sub/user %)) subs*)
-      {:params.checked/subscriptions (mapv #(biffs/joinify @malli-opts %) subs*)})))
+  (let [sub-ids (mapv #(some-> % name parse-uuid) (keys (:subs params)))
+        subs* (when (not-empty sub-ids)
+                (query {:select [:sub/id :sub/user-id]
+                        :from :sub
+                        :where [:in :sub/id sub-ids]}))]
 
-(defn- index-update [index-get id f]
-  (let [old-doc (index-get id)
-        new-doc (f old-doc)]
-    (when (not= old-doc new-doc)
-      {id new-doc})))
+    (when (and (= (count sub-ids) (count subs*))
+               (every? #(= (:uid session) (:sub/user-id %)) subs*))
+      {:params.checked/subscriptions
+       (mapv #(select-keys % [:sub/id]) subs*)})))
 
-(def last-published-index
-  {:id :last-published
-   :version 1
-   :schema [:tuple :uuid :time/instant] ;; TODO maybe enforce this in tests/dev or something
-   :indexer
-   (fn [{:biff.index/keys [index-get op doc]}]
-     (when-let [id (and (= op ::xt/put)
-                        (lib.item/source-id doc))]
-       (index-update index-get
-                     id
-                     (fn [last-published]
-                       (->> [last-published (lib.item/published-at doc)]
-                            (filterv some?)
-                            (apply max-key inst-ms))))))})
-
-(def unread-index
-  {:id :unread
-   :version 0
-   :schema [:or {:registry {}}
-            ;; user+source -> read
-            [:tuple [:tuple :uuid :uuid] :int]
-            ;; source -> total
-            [:tuple :uuid :int]
-            ;; item -> source
-            [:tuple :uuid :uuid]
-            ;; rec -> item-read?
-            [:tuple :uuid [:enum true]]]
-   :indexer
-   (fn [{:biff.index/keys [index-get op doc]}]
-     (let [source-id (lib.item/source-id doc)]
-       (cond
-         ;; When a new item is created, increment its source's unread count.
-         (and (= op ::xt/put) source-id (-> (:xt/id doc) index-get nil?))
-         {(:xt/id doc) source-id
-          source-id ((fnil inc 0) (index-get source-id))}
-
-         ;; When an item is read, decrement its source's unread count.
-         (and (= op ::xt/put) (:user-item/user doc))
-         (let [new-doc-read? (lib.user-item/read? doc)
-               old-doc-read? (boolean (index-get (:xt/id doc)))
-               source-id (index-get (:user-item/item doc))]
-           (when (and source-id (not= new-doc-read? old-doc-read?))
-             (let [id [(:user-item/user doc) source-id]
-                   n-read ((fnil (if new-doc-read? inc dec) 0) (index-get id))]
-               {(:xt/id doc) (when new-doc-read? true)
-                id           (when (not= n-read 0) n-read)}))))))})
-
-(defresolver unread-items [{:keys [biff/db]} subscriptions]
-  #::pco{:input [{:sub/user [:xt/id]}
-                 {:sub/items [:xt/id]}]
-         :output [{:sub/unread-items [:xt/id]}]
+(defresolver unread-items [{:biff/keys [query]} subscriptions]
+  #::pco{:input [:sub/user-id
+                 {:sub/items [:item/id]}]
+         :output [{:sub/unread-items [:item/id]}]
          :batch? true}
-  (let [inputs (for [{:sub/keys [user items]} subscriptions
-                     item items]
-                 [(:xt/id user) (:xt/id item)])
-        user->read-items (into {}
-                               (map (fn [[user results]]
-                                      [user (set (mapv second results))]))
-                               (group-by
-                                first
-                                (q db
-                                   '{:find [user item]
-                                     :in [[[user item]]]
-                                     :timeout 120000
-                                     :where [[usit :user-item/item item]
-                                             [usit :user-item/user user]
-                                             (or-join [usit]
-                                               [usit :user-item/viewed-at _]
-                                               [usit :user-item/skipped-at _]
-                                               [usit :user-item/favorited-at _]
-                                               [usit :user-item/disliked-at _]
-                                               [usit :user-item/reported-at _])]}
-                                   inputs)))]
-    (mapv (fn [{:sub/keys [user items] :as sub}]
-            (let [read-items (get user->read-items (:xt/id user) #{})
-                  unread-items (filterv (complement (comp read-items :xt/id)) items)]
-              (merge sub
-                     {:sub/unread-items unread-items})))
+  (let [all-item-ids (into [] (comp (mapcat :sub/items) (map :item/id)) subscriptions)
+        results (when (not-empty all-item-ids)
+                  (query {:select [:user-item/user-id :user-item/item-id]
+                          :from :user-item
+                          :where [:and
+                                  [:in :user-item/item-id all-item-ids]
+                                  [:is-not [:coalesce
+                                            :user-item/viewed-at
+                                            :user-item/skipped-at
+                                            :user-item/favorited-at
+                                            :user-item/disliked-at
+                                            :user-item/reported-at]
+                                   nil]]}))
+        user->read-items (update-vals (group-by :user-item/user-id (or results []))
+                                      (fn [results]
+                                        (into #{} (map :user-item/item-id) results)))]
+    (mapv (fn [{:sub/keys [user-id items]}]
+            (let [read-items (get user->read-items user-id #{})
+                  unread-items (filterv (complement (comp read-items :item/id)) items)]
+              {:sub/unread-items unread-items}))
           subscriptions)))
 
-(defresolver mv [{:keys [biff/db]} subs*]
+(defresolver mv [{:biff/keys [query]} subs*]
   {::pco/input  [:sub/id]
-   ::pco/output [{:sub/mv [:xt/id]}]
+   ::pco/output [{:sub/mv [:mv-sub/id]}]
    ::pco/batch?  true}
-  (let [sub->mv (into {}
-                      (q db
-                         '{:find [sub mv]
-                           :in [[sub ...]]
-                           :where [[mv :mv.sub/sub sub]]}
-                         (mapv :sub/id subs*)))]
-    (mapv (fn [{:keys [sub/id] :as sub}]
-            (merge sub
-                   (when-some [mv-id (sub->mv id)]
-                     {:sub/mv {:xt/id mv-id}})))
-          subs*)))
+  (let [sub-ids (mapv :sub/id subs*)
+        results (mapv (fn [{:mv-sub/keys [id sub-id]}]
+                        {:sub/id sub-id
+                         :sub/mv {:mv-sub/id id}})
+                      (query {:select [:mv-sub/id :mv-sub/sub-id]
+                              :from :mv-sub
+                              :where [:in :mv-sub/sub-id sub-ids]}))]
+    (lib.core/restore-order subs* :sub/id results)))
 
 (def module {:resolvers [user-subs
-                         sub-info
                          sub-id->xt-id
                          email-title
                          feed-sub-title
-                         unread
+                         items-unread
                          published-at
                          items
                          latest-item
@@ -263,6 +294,6 @@
                          feed-sub-subtitle
                          latest-email-item
                          email-subtitle
-                         mv]
-             :indexes [last-published-index
-                       unread-index]})
+                         total
+                         items-read
+                         mv]})

@@ -31,57 +31,77 @@
    :result (1 2 3 :a :b 4 :c :d 5)}
   _
   {:eval
-   (t/with-db
-    [db
-     [{:xt/id "skip1",
-       :skip/user "user1",
-       :skip/items ["item1" "item2"],
-       :skip/timeline-created-at #time/instant "2000-01-01T00:00:00Z"}
-      {:xt/id "usit1",
-       :user-item/item "item3",
-       :user-item/user "user1",
-       :user-item/favorited-at #time/instant "2001-01-01T00:00:00Z"}
-      {:xt/id "skip2",
-       :skip/user "user1",
-       :skip/items ["item4"],
-       :skip/timeline-created-at #time/instant "2002-01-01T00:00:00Z"}
-      {:xt/id "usit2",
-       :user-item/item "item5",
-       :user-item/user "user1",
-       :user-item/viewed-at #time/instant "2003-01-01T00:00:00Z"}]]
+   (t/with-sqlite
+    [ctx
+     {:skip
+      [{:skip/id (t/uuid 31),
+        :skip/reclist-id (t/uuid 21),
+        :skip/item-id (t/uuid 11)}
+       {:skip/id (t/uuid 32),
+        :skip/reclist-id (t/uuid 21),
+        :skip/item-id (t/uuid 12)}
+       {:skip/id (t/uuid 33),
+        :skip/reclist-id (t/uuid 22),
+        :skip/item-id (t/uuid 14)}],
+      :reclist
+      [{:reclist/id (t/uuid 21),
+        :reclist/user-id (t/uuid 1),
+        :reclist/created-at (t/instant 2000),
+        :reclist/clicked #{}}
+       {:reclist/id (t/uuid 22),
+        :reclist/user-id (t/uuid 1),
+        :reclist/created-at (t/instant 2002),
+        :reclist/clicked #{}}],
+      :user-item
+      [{:user-item/id (t/uuid 41),
+        :user-item/item-id (t/uuid 13),
+        :user-item/user-id (t/uuid 1),
+        :user-item/favorited-at (t/instant 2001)}
+       {:user-item/id (t/uuid 42),
+        :user-item/item-id (t/uuid 15),
+        :user-item/user-id (t/uuid 1),
+        :user-item/viewed-at (t/instant 2003)}]}]
     (sub-affinity*
-     {:biff/db db}
-     [{:sub/id "sub1",
+     ctx
+     [{:sub/id (t/uuid 51),
        :sub/title "my sub",
-       :sub/user {:xt/id "user1"},
-       :sub/items [{:xt/id "item1"} {:xt/id "item2"} {:xt/id "item3"}]}
-      {:sub/id "sub2",
+       :sub/user-id (t/uuid 1),
+       :sub/items
+       [{:item/id (t/uuid 11)}
+        {:item/id (t/uuid 12)}
+        {:item/id (t/uuid 13)}]}
+      {:sub/id (t/uuid 52),
        :sub/title "my other sub",
-       :sub/user {:xt/id "user1"},
-       :sub/items [{:xt/id "item4"} {:xt/id "item5"}]}])),
+       :sub/user-id (t/uuid 1),
+       :sub/items [{:item/id (t/uuid 14)} {:item/id (t/uuid 15)}]}])),
    :result
    [{:sub/n-interactions 3,
      :sub/new false,
+     :sub/user-id #uuid "00010000-0000-0000-0000-000000000001",
      :sub/affinity-low* 0.6287594284880811,
      :sub/title "my sub",
      :sub/affinity-high* 0.8861517686835451,
-     :sub/id "sub1",
+     :sub/id #uuid "00510000-0000-0000-0000-000000000051",
      :sub/scores (10.0 -0.9355069850316178 -0.8751733190429475),
-     :sub/items [{:xt/id "item1"} {:xt/id "item2"} {:xt/id "item3"}],
-     :sub/user {:xt/id "user1"},
+     :sub/items
+     [{:item/id #uuid "00110000-0000-0000-0000-000000000011"}
+      {:item/id #uuid "00120000-0000-0000-0000-000000000012"}
+      {:item/id #uuid "00130000-0000-0000-0000-000000000013"}],
      :sub/all-interactions
      ({:action :skipped, :t #time/instant "2000-01-01T00:00:00Z"}
       {:action :skipped, :t #time/instant "2000-01-01T00:00:00Z"}
       {:action :favorited, :t #time/instant "2001-01-01T00:00:00Z"})}
     {:sub/n-interactions 2,
      :sub/new false,
+     :sub/user-id #uuid "00010000-0000-0000-0000-000000000001",
      :sub/affinity-low* 0.27354641067767876,
      :sub/title "my other sub",
      :sub/affinity-high* 0.872047711040352,
-     :sub/id "sub2",
+     :sub/id #uuid "00520000-0000-0000-0000-000000000052",
      :sub/scores (2.0 -0.9355069850316178),
-     :sub/items [{:xt/id "item4"} {:xt/id "item5"}],
-     :sub/user {:xt/id "user1"},
+     :sub/items
+     [{:item/id #uuid "00140000-0000-0000-0000-000000000014"}
+      {:item/id #uuid "00150000-0000-0000-0000-000000000015"}],
      :sub/all-interactions
      ({:action :skipped, :t #time/instant "2002-01-01T00:00:00Z"}
       {:action :viewed, :t #time/instant "2003-01-01T00:00:00Z"})}]}
@@ -127,7 +147,7 @@
        {:item/rec-type :item.rec-type/subscription,
         :sub/title "sub2",
         :sub/unread-items []}],
-      :user/digest-sub-items [{:xt/id "item1"}]})),
+      :user/digest-sub-items [{:item/id "item1"}]})),
    :result
    {:user/icymi-sub-recs
     [{:item/id "item2",
@@ -139,7 +159,7 @@
    (binding
     [gen/*rnd* (java.util.Random. 0)]
     (icymi-bookmark-recs
-     {:user/digest-bookmarks [{:xt/id "item1"} {:xt/id "item2"}],
+     {:user/digest-bookmarks [{:item/id "item1"} {:item/id "item2"}],
       :user/unread-bookmarks
       [{:item/id "item1",
         :item/ingested-at (t/instant 2000),
@@ -193,4 +213,37 @@
      {:item/id "item1",
       :item/ingested-at #time/instant "2001-01-01T00:00:00Z",
       :item/n-skipped 1}]}}
+  _
+  {:doc "read-urls",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:item
+      [{:item/id (t/uuid 1), :item/url "url1"}
+       {:item/id (t/uuid 2), :item/url "url2"}],
+      :user-item
+      [{:user-item/id (t/uuid 11),
+        :user-item/user-id (t/uuid 100),
+        :user-item/item-id (t/uuid 1)}
+       {:user-item/id (t/uuid 12),
+        :user-item/user-id (t/uuid 100),
+        :user-item/item-id (t/uuid 2),
+        :user-item/viewed-at (t/instant 2000)}]}]
+    (read-urls ctx {:user/id (t/uuid 100)})),
+   :result {:user/read-urls #{"url2"}}}
+  _
+  {:doc "clicked-ads",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:ad-click
+      [{:ad-click/id (t/uuid 1),
+        :ad-click/ad-id (t/uuid 11),
+        :ad-click/user-id (t/uuid 100)}
+       {:ad-click/id (t/uuid 2),
+        :ad-click/ad-id (t/uuid 12),
+        :ad-click/user-id (t/uuid 200)}]}]
+    (clicked-ads ctx {:user/id (t/uuid 100)})),
+   :result
+   {:user/clicked-ads #{#uuid "00110000-0000-0000-0000-000000000011"}}}
   _]}

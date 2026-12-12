@@ -1,11 +1,18 @@
 {:paths ["src" "resources" "target/resources" "target/classes"]
- :deps {com.biffweb/biff                    {:git/url "https://github.com/jacobobryant/biff"
-                                             ;; indexes branch
-                                             :git/sha "7836079fc64a6334ea5a43e5e92bcbd7faa1d300"}
+ :deps {com.biffweb/biff                    {:local/root "vendor/biff" ; biff @ 0e1e207, see vendor/README.md
+                                             :exclusions [com.xtdb/xtdb-core
+                                                          com.xtdb/xtdb-jdbc
+                                                          com.xtdb/xtdb-rocksdb
+                                                          org.postgresql/postgresql]}
+        io.github.jacobobryant/biff.sqlite  {:local/root "vendor/biff.sqlite"} ; @ 64a6435, see vendor/README.md
+
         vouch-opensource/fugato             {:git/url "https://github.com/vouch-opensource/fugato"
                                              :git/sha "4c1f687bca84f1f7777f347acdaafd49c182eae0"}
         com.stuartsierra/dependency         {:mvn/version "1.0.0"}
-        com.wsscode/pathom3                 {:mvn/version "2023.08.22-alpha"}
+        com.wsscode/pathom3                 {;:mvn/version "2025.01.16-alpha"
+                                             ;; Includes https://github.com/wilkerlucio/pathom3/pull/234
+                                             :git/url "https://github.com/jacobobryant/pathom3"
+                                             :git/sha "9ca960a70e05643e1985c1c22b5b487307989307"}
         camel-snake-kebab/camel-snake-kebab {:mvn/version "0.4.3"}
         org.clojure/core.memoize            {:mvn/version "1.0.257"}
         org.clj-commons/claypoole           {:mvn/version "1.2.2"}
@@ -16,21 +23,26 @@
                                              :exclusions [org.clojure/clojurescript]}
         throttler/throttler                 {:mvn/version "1.0.1"}
         metosin/malli                       {:mvn/version "0.16.3"}
-        oauth/oauth.one                     {:mvn/version "0.7.0"}
         org.clojure/clojure                 {:mvn/version "1.12.0"}
         org.subethamail/subethasmtp         {:mvn/version "3.1.7"}
         remus/remus                         {:mvn/version "0.2.2"}
         com.taoensso/nippy                  {:mvn/version "3.2.0"}
         com.taoensso/tufte                  {:mvn/version "2.6.3"}
         babashka/process                    {:mvn/version "0.1.8"}
-        com.novemberain/pantomime           {:mvn/version "2.11.0"}
         org.clojure/data.csv                {:mvn/version "1.0.0"}
         org.jsoup/jsoup                     {:mvn/version "1.11.3"}
         com.stripe/stripe-java              {:mvn/version "22.10.0"}
         cld/cld                             {:mvn/version "0.1.0"}
-        org.apache.spark/spark-core_2.13    {:mvn/version "3.5.5"}
-        org.apache.spark/spark-mllib_2.13   {:mvn/version "3.5.5"}
-        ring/ring-jetty-adapter             {:mvn/version "1.13.0"}
+
+        ;; org.bouncycastle/bcprov-jdk15on conflicts with the jdk18on version pulled in by Biff (via
+        ;; Buddy)
+        oauth/oauth.one                     {:mvn/version "0.7.0"
+                                             :exclusions [org.bouncycastle/bcprov-jdk15on]}
+        com.novemberain/pantomime           {:mvn/version "2.11.0"
+                                             :exclusions [org.bouncycastle/bcprov-jdk15on]}
+
+        org.apache.spark/spark-core_2.13    {:mvn/version "4.1.0"}
+        org.apache.spark/spark-mllib_2.13   {:mvn/version "4.1.0"}
         potemkin/potemkin                   {:mvn/version "0.4.6"}
         io.github.tonsky/fast-edn           {:mvn/version "1.1.3"}
         org.clojure/java.classpath          {:mvn/version "1.0.0"}
@@ -45,22 +57,43 @@
         org.slf4j/jul-to-slf4j              {:mvn/version "1.7.36"}
         org.slf4j/jcl-over-slf4j            {:mvn/version "1.7.36"}
 
-        io.github.biffweb/migrate           {:git/tag "v1.0" :git/sha "c490275" :deps/root "xtdb1"}}
+        ;;io.github.biffweb/migrate           {:git/tag "v1.0" :git/sha "c490275" :deps/root "xtdb1"}
+
+        ;; sqlite (biff.sqlite brings sqlite-jdbc, next.jdbc, honeysql, HikariCP)
+        }
  :aliases
- {:run {:extra-deps {com.biffweb/tasks {:git/url "https://github.com/jacobobryant/biff",
-                                        :git/sha "c53c273c7e1a1773a57f9df6750a7c4448e47052"
-                                        :deps/root "libs/tasks"}}
+ {:run {:extra-deps {com.biffweb/tasks {:local/root "vendor/biff-tasks"}}
         :extra-paths ["dev" "test"]
-        :jvm-opts ["--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"
+        :jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
+                   "-Dio.netty.tryReflectionSetAccessible=true"
+                   "-Djdk.attach.allowAttachSelf"
+                   "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"
                    "--add-exports=java.base/sun.security.action=ALL-UNNAMED"
                    "-XX:-OmitStackTraceInFastThrow"
                    "-XX:+CrashOnOutOfMemoryError"
                    "-Dbiff.env.BIFF_PROFILE=dev"]
         :main-opts ["-m" "com.biffweb.task-runner" "tasks/tasks"]}
+  :dev-server {:extra-paths ["dev" "test"]
+               :jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
+                          "-Dio.netty.tryReflectionSetAccessible=true"
+                          "-Djdk.attach.allowAttachSelf"
+                          "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"
+                          "--add-exports=java.base/sun.security.action=ALL-UNNAMED"
+                          "-XX:-OmitStackTraceInFastThrow"
+                          "-XX:+CrashOnOutOfMemoryError"
+                          "-Dbiff.env.BIFF_PROFILE=dev"]
+               :main-opts ["-m" "com.yakread"]}
   :prod {:jvm-opts ["-Xmx32g" ; TODO move this out of source control somehow
+                    "--add-opens=java.base/java.nio=ALL-UNNAMED"
+                    "-Dio.netty.tryReflectionSetAccessible=true"
+                    "-Djdk.attach.allowAttachSelf"
                     "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED"
                     "--add-exports=java.base/sun.security.action=ALL-UNNAMED"
                     "-XX:-OmitStackTraceInFastThrow"
                     "-XX:+CrashOnOutOfMemoryError"
                     "-Dbiff.env.BIFF_PROFILE=prod"]
-         :main-opts ["-m" "com.yakread"]}}}
+         :main-opts ["-m" "com.yakread"]}}
+ :mvn/repos
+ {"central"         {:url "https://repo1.maven.org/maven2/"}
+  "clojars"         {:url "https://clojars.org/repo"}
+  "sonatype-snapshots" {:url "https://central.sonatype.com/repository/maven-snapshots/"}}}

@@ -1,0 +1,249 @@
+{:require
+ [[com.yakread.lib.test :as t]
+  [clojure.data.generators :as gen]
+  [com.yakread.model.item :refer :all]
+  [com.wsscode.pathom3.connect.operation :as pco]],
+ :tests
+ [{:eval
+   (t/with-sqlite
+    [ctx
+     {:user-item
+      [{:user-item/id (t/uuid 1),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 100),
+        :user-item/favorited-at (t/instant 2000)}
+       {:user-item/id (t/uuid 2),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 200)}
+       {:user-item/id (t/uuid 3),
+        :user-item/user-id (t/uuid 20),
+        :user-item/item-id (t/uuid 300),
+        :user-item/favorited-at (t/instant 2000)}]}]
+    (user-favorites ctx {:user/id (t/uuid 10)})),
+   :result {:user/favorites [], :user/more-favorites false}}
+  _
+  {:eval
+   (t/with-sqlite
+    [ctx
+     {:user-item
+      [{:user-item/id (t/uuid 1),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 100),
+        :user-item/bookmarked-at (t/instant 2000)}
+       {:user-item/id (t/uuid 2),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 200)}
+       {:user-item/id (t/uuid 3),
+        :user-item/user-id (t/uuid 20),
+        :user-item/item-id (t/uuid 300),
+        :user-item/bookmarked-at (t/instant 2000)}]}]
+    (user-bookmarks ctx {:user/id (t/uuid 10)})),
+   :result {:user/bookmarks [], :user/more-bookmarks false}}
+  _
+  {:eval
+   (t/with-sqlite
+    [ctx
+     {:reclist
+      [{:reclist/id (t/uuid 1), :reclist/user-id (t/uuid 10)}
+       {:reclist/id (t/uuid 2), :reclist/user-id (t/uuid 10)}
+       {:reclist/id (t/uuid 3), :reclist/user-id (t/uuid 20)}
+       {:reclist/id (t/uuid 4), :reclist/user-id (t/uuid 10)}
+       {:reclist/id (t/uuid 5), :reclist/user-id (t/uuid 10)}],
+      :skip
+      [{:skip/id (t/uuid 11),
+        :skip/reclist-id (t/uuid 1),
+        :skip/item-id (t/uuid 100)}
+       {:skip/id (t/uuid 12),
+        :skip/reclist-id (t/uuid 2),
+        :skip/item-id (t/uuid 100)}
+       {:skip/id (t/uuid 13),
+        :skip/reclist-id (t/uuid 3),
+        :skip/item-id (t/uuid 100)}
+       {:skip/id (t/uuid 14),
+        :skip/reclist-id (t/uuid 4),
+        :skip/item-id (t/uuid 200)}
+       {:skip/id (t/uuid 15),
+        :skip/reclist-id (t/uuid 5),
+        :skip/item-id (t/uuid 300)}]}]
+    (n-skipped
+     (assoc ctx :session {:uid (t/uuid 10)})
+     [{:item/id (t/uuid 100)}
+      {:item/id (t/uuid 200)}
+      {:item/id (t/uuid 400)}])),
+   :result
+   [{:item/id #uuid "01000000-0000-0000-0000-000000000100",
+     :item/n-skipped 2}
+    {:item/id #uuid "02000000-0000-0000-0000-000000000200",
+     :item/n-skipped 1}
+    {:item/id #uuid "04000000-0000-0000-0000-000000000400",
+     :item/n-skipped 0}]}
+  _
+  {:eval
+   (t/with-sqlite
+    [ctx
+     {:user-item
+      [{:user-item/id (t/uuid 1),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 100)}
+       {:user-item/id (t/uuid 2),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 200)}
+       {:user-item/id (t/uuid 3),
+        :user-item/user-id (t/uuid 20),
+        :user-item/item-id (t/uuid 300)}]}]
+    (user-item
+     (assoc ctx :session {:uid (t/uuid 10)})
+     [{:item/id (t/uuid 100)}
+      {:item/id (t/uuid 200)}
+      {:item/id (t/uuid 300)}])),
+   :result
+   [{:item/id #uuid "01000000-0000-0000-0000-000000000100",
+     :item/user-item
+     {:user-item/id #uuid "00010000-0000-0000-0000-000000000001"}}
+    {:item/id #uuid "02000000-0000-0000-0000-000000000200",
+     :item/user-item
+     {:user-item/id #uuid "00020000-0000-0000-0000-000000000002"}}
+    {:item/id #uuid "03000000-0000-0000-0000-000000000300",
+     :item/user-item {}}]}
+  _
+  {:doc "image-from-feed",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:feed
+      [{:feed/id (t/uuid 1),
+        :feed/url "url1",
+        :feed/image-url "image-url1"}
+       {:feed/id (t/uuid 2),
+        :feed/url "url2",
+        :feed/image-url "image-url2"}]}]
+    (image-from-feed
+     ctx
+     [{:item/feed {:feed/image-url "image-url3"}}
+      {:item/feed {:feed/image-url "image-url4"},
+       :item/feed-url "url1"}
+      {:item/feed-url "url1"}
+      {:item/feed-url "url3"}])),
+   :result
+   [{:item/image-url "image-url3"}
+    {:item/image-url "image-url4"}
+    {:item/image-url "image-url1"}
+    {}]}
+  _
+  {:doc "history-items",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:user-item
+      [{:user-item/id (t/uuid 1),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 100),
+        :user-item/viewed-at (t/instant 2000)}
+       {:user-item/id (t/uuid 2),
+        :user-item/user-id (t/uuid 10),
+        :user-item/item-id (t/uuid 200),
+        :user-item/viewed-at (t/instant 1999),
+        :user-item/favorited-at (t/instant 2001)}]}]
+    {:all (history-items ctx {:session/user {:user/id (t/uuid 10)}}),
+     :page-1
+     (history-items
+      (pco/with-node-params ctx {:batch-size 1})
+      {:session/user {:user/id (t/uuid 10)}}),
+     :page-2
+     (history-items
+      ctx
+      {:session/user {:user/id (t/uuid 10)},
+       :params/paginate-after (t/uuid 200)})}),
+   :result
+   {:all
+    {:user/history-items
+     [{:item/id #uuid "02000000-0000-0000-0000-000000000200",
+       :item/user-item
+       {:user-item/id #uuid "00020000-0000-0000-0000-000000000002"}}
+      {:item/id #uuid "01000000-0000-0000-0000-000000000100",
+       :item/user-item
+       {:user-item/id #uuid "00010000-0000-0000-0000-000000000001"}}]},
+    :page-1
+    {:user/history-items
+     [{:item/id #uuid "02000000-0000-0000-0000-000000000200",
+       :item/user-item
+       {:user-item/id #uuid "00020000-0000-0000-0000-000000000002"}}]},
+    :page-2
+    {:user/history-items
+     [{:item/id #uuid "01000000-0000-0000-0000-000000000100",
+       :item/user-item
+       {:user-item/id
+        #uuid "00010000-0000-0000-0000-000000000001"}}]}}}
+  _
+  {:doc "feed-sub",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:sub
+      [{:sub/id (t/uuid 1),
+        :sub/user-id (t/uuid 10),
+        :sub/feed-id (t/uuid 100)}
+       {:sub/id (t/uuid 2),
+        :sub/user-id (t/uuid 10),
+        :sub/feed-id (t/uuid 200)}]}]
+    (feed-sub
+     (assoc ctx :session {:uid (t/uuid 10)})
+     [{:item/feed-id (t/uuid 100)}])),
+   :result
+   [{:item/sub
+     {:sub/id #uuid "00010000-0000-0000-0000-000000000001"}}]}
+  _
+  {:doc "email-sub",
+   :eval (email-sub {:item/email-sub-id (t/uuid 3)}),
+   :result
+   {:item/sub {:sub/id #uuid "00030000-0000-0000-0000-000000000003"}}}
+  _
+  {:doc "digest-sends",
+   :eval
+   (t/with-sqlite
+    [ctx
+     {:digest
+      [{:digest/id (t/uuid 1),
+        :digest/user-id (t/uuid 10),
+        :digest/ad-id (t/uuid 500)}
+       {:digest/id (t/uuid 2),
+        :digest/user-id (t/uuid 10),
+        :digest/ad-id (t/uuid 500)}],
+      :digest-item
+      [{:digest-item/id (t/uuid 11),
+        :digest-item/digest-id (t/uuid 1),
+        :digest-item/item-id (t/uuid 200)}
+       {:digest-item/id (t/uuid 12),
+        :digest-item/digest-id (t/uuid 1),
+        :digest-item/item-id (t/uuid 300)}
+       {:digest-item/id (t/uuid 13),
+        :digest-item/digest-id (t/uuid 1),
+        :digest-item/item-id (t/uuid 400)}
+       {:digest-item/id (t/uuid 14),
+        :digest-item/digest-id (t/uuid 2),
+        :digest-item/item-id (t/uuid 400)}]}]
+    (digest-sends
+     (assoc ctx :session {:uid (t/uuid 10)})
+     [{:item/id (t/uuid 100)}
+      {:item/id (t/uuid 200)}
+      {:item/id (t/uuid 300)}
+      {:item/id (t/uuid 400)}
+      {:item/id (t/uuid 600)}
+      {:item/id (t/uuid 500)}
+      {:item/id (t/uuid 700)}])),
+   :result
+   [{:item/id #uuid "01000000-0000-0000-0000-000000000100",
+     :item/n-digest-sends 0}
+    {:item/id #uuid "02000000-0000-0000-0000-000000000200",
+     :item/n-digest-sends 1}
+    {:item/id #uuid "03000000-0000-0000-0000-000000000300",
+     :item/n-digest-sends 1}
+    {:item/id #uuid "04000000-0000-0000-0000-000000000400",
+     :item/n-digest-sends 2}
+    {:item/id #uuid "06000000-0000-0000-0000-000000000600",
+     :item/n-digest-sends 0}
+    {:item/id #uuid "05000000-0000-0000-0000-000000000500",
+     :item/n-digest-sends 0}
+    {:item/id #uuid "07000000-0000-0000-0000-000000000700",
+     :item/n-digest-sends 0}]}
+  _]}

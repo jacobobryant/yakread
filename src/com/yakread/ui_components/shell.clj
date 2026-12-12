@@ -21,7 +21,7 @@
     "/css/main.css"))
 
 (defresolver pages [{:keys [reitit.core/match]} {{:keys [user/roles]} :user/current}]
-  #::pco{:input [{(? :user/current) [:user/roles]}]}
+  #::pco{:input [{(? :user/current) [(? :user/roles)]}]}
   {:app.shell/pages
    (let [route-ns (-> match :data :name namespace)]
      (->> (cond-> [#:app.shell.page{:route-sym routes/for-you
@@ -42,16 +42,17 @@
                    #:app.shell.page{:route-sym routes/advertise
                                     :title "Advertise"
                                     :icon "dollar-sign"}]
-            (contains? roles :admin) (conj #:app.shell.page{:route-sym routes/admin
+            (contains? roles :admin) (conj #:app.shell.page{:route-sym routes/admin-dashboard
+                                                            :active-ns "com.yakread.app.admin"
                                                             :title "Admin"
                                                             :icon "lock"}))
-          (mapv (fn [{:keys [app.shell.page/route-sym] :as page}]
+          (mapv (fn [{:keys [app.shell.page/route-sym app.shell.page/active-ns] :as page}]
                   (merge page #:app.shell.page{:href (href route-sym)
-                                               :active (str/starts-with? route-ns (namespace route-sym))})))))})
+                                               :active (str/starts-with? route-ns (or active-ns (namespace route-sym)))})))))})
 
 (defresolver app-head [{user :session/user}]
-  #::pco{:input [{(? :session/user) [:xt/id
-                                     (? :user/timezone*)]}]}
+  #::pco{:input [{(? :session/user) [:user/id
+                                     (? :user/timezone)]}]}
   {:app.shell/app-head
    [[:link {:rel "stylesheet" :href (css-path)}]
     [:script {:src "/vendor/cdn.jsdelivr.net/npm/htmx.org@2.0.5/dist/htmx.min.js"}]
@@ -72,7 +73,7 @@
     [:link {:rel "mask-icon", :href "/safari-pinned-tab.svg", :color "#5bbad5"}]
     [:meta {:name "msapplication-TileColor", :content "#da532c"}]
     [:meta {:name "theme-color", :content "#222222"}]
-    (when (and user (not (:user/timezone* user)))
+    (when (and user (not (:user/timezone user)))
       [:script
        (biff/unsafe
         (str "set_timezone('" (href routes/set-timezone) "', '" csrf/*anti-forgery-token* "');"))])]})

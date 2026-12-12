@@ -5,10 +5,11 @@
    [com.biffweb :as biff]
    [com.wsscode.pathom3.connect.operation :as pco :refer [? defresolver]]
    [com.yakread.lib.form :as lib.form]
+   [com.yakread.lib.fx :as fx]
    [com.yakread.lib.middleware :as lib.mid]
-   [com.yakread.lib.pipeline :as lib.pipe]
-   [com.yakread.lib.route :as lib.route :refer [defget defpost defpost-pathom href]]
-   [com.yakread.lib.ui :as ui])
+   [com.yakread.lib.route :as lib.route :refer [href]]
+   [com.yakread.lib.ui :as ui]
+   [tick.core :as tick])
   (:import
    [java.time LocalTime ZoneId]
    [java.time.format DateTimeFormatter]))
@@ -26,180 +27,172 @@
 (declare page)
 (declare account-deleted)
 
-(defpost set-timezone
-  :start
+(fx/defroute set-timezone
+  :post
   (fn [{:keys [session biff.form/params]}]
-    {:biff.pipe/next [(lib.pipe/tx
-                       [{:db/doc-type :user
-                         :xt/id (:uid session)
-                         :db/op :update
-                         :user/timezone (:user/timezone params)}])]
+    {:biff.fx/sqlite [{:update :user
+                       :set {:user/timezone (:user/timezone params)}
+                       :where [:= :user/id (:uid session)]}]
      :status 204}))
 
-(defpost save-settings
-  :start
+(fx/defroute save-settings
+  :post
   (fn [{:keys [session biff.form/params]}]
-    (biff/pprint params)
-    {:biff.pipe/next [(lib.pipe/tx
-                       [(merge {:db/doc-type :user
-                                :xt/id (:uid session)
-                                :db/op :update
-                                :user/use-original-links false}
-                               (select-keys params [:user/digest-days
-                                                    :user/send-digest-at
-                                                    :user/timezone
-                                                    :user/use-original-links]))])]
+    {:biff.fx/sqlite [{:update :user
+                       :set (merge {:user/use-original-links false
+                                    :user/digest-days #{}}
+                                   (select-keys params [:user/digest-days
+                                                        :user/send-digest-at
+                                                        :user/timezone
+                                                        :user/use-original-links]))
+                       :where [:= :user/id (:uid session)]}]
      :status 303
      :headers {"location" (href page)}}))
 
-(def stripe-webhook
-  ["/stripe/webhook"
-   {:post
-    (lib.route/wrap-nippy-params
-     (lib.pipe/make
-      :start
-      (fn [{:keys [body-params] :as ctx}]
-        (log/info "received stripe event" (:type body-params))
-        (if-some [next-state (case (:type body-params)
-                               "customer.subscription.created" :update
-                               "customer.subscription.updated" :update
-                               "customer.subscription.deleted" :delete
-                               nil)]
-          {:biff.pipe/next [next-state]}
-          {:status 204}))
+(fx/defroute stripe-webhook "/stripe/webhook"
+  :post
+  (fn [{:keys [body-params] :as ctx}]
+    (log/info "received stripe event" (:type body-params))
+    (if-some [next-state (case (:type body-params)
+                           "customer.subscription.created" :update-plan
+                           "customer.subscription.updated" :update-plan
+                           "customer.subscription.deleted" :delete-plan
+                           nil)]
+      {:biff.fx/next next-state}
+      {:status 204}))
 
-      :update
-      (fn [{:keys [biff/db stripe/quarter-price-id body-params]}]
-        (let [{:keys [customer items cancel_at]} (get-in body-params [:data :object])
-              price-id (get-in items [:data 0 :price :id])
-              plan (if (= quarter-price-id price-id)
-                     :quarter
-                     :annual)
-              user-id (biff/lookup-id db :user/customer-id customer)]
-          {:biff.pipe/next [(lib.pipe/tx
-                             [{:db/doc-type :user
-                               :db/op :update
-                               :xt/id user-id
-                               :user/plan plan
-                               :user/cancel-at (if cancel_at
-                                                 (java.time.Instant/ofEpochMilli (* cancel_at 1000))
-                                                 :db/dissoc)}])]
-           :status 204}))
+  :update-plan
+  (fn [{:keys [biff/query stripe/quarter-price-id body-params]}]
+    (let [{:keys [customer items cancel_at]} (get-in body-params [:data :object])
+          price-id (get-in items [:data 0 :price :id])
+          plan (if (= quarter-price-id price-id)
+                 :user.plan/quarter
+                 :user.plan/annual)
+          [{user-id :user/id}] (query
+                                {:select :user/id
+                                 :from :user
+                                 :where [:= :user/customer-id customer]})]
+      {:biff.fx/sqlite [{:update :user
+                         :set {:user/plan [:lift plan]
+                               :user/cancel-at (when cancel_at
+                                                 (tick/in (tick/instant (* cancel_at 1000))
+                                                          "UTC"))}
+                         :where [:= :user/id user-id]}]
+       :status 204}))
 
-      :delete
-      (fn [{:keys [biff/db body-params]}]
-        (let [{:keys [customer]} (get-in body-params [:data :object])
-              user-id (biff/lookup-id db :user/customer-id customer)]
-          {:biff.pipe/next [(lib.pipe/tx
-                             [{:db/doc-type :user
-                               :db/op :update
-                               :xt/id user-id
-                               :user/plan :db/dissoc
-                               :user/cancel-at :db/dissoc}])]
-           :status 204}))))}])
+  :delete-plan
+  (fn [{:keys [biff/query body-params]}]
+    (let [{:keys [customer]} (get-in body-params [:data :object])
+          [{user-id :user/id}] (query
+                                {:select :user/id
+                                 :from :user
+                                 :where [:= :user/customer-id customer]})]
+      {:biff.fx/sqlite [{:update :user
+                         :set {:user/plan nil
+                               :user/cancel-at nil}
+                         :where [:= :user/id user-id]}]
+       :status 204})))
 
-(defpost manage-premium
-  :start
-  (fn [_]
-    {:biff.pipe/next [(lib.pipe/pathom {} [{:session/user [:user/customer-id]}])
-                      :create-session]})
+(fx/defroute-pathom manage-premium
+  [{:session/user [:user/customer-id]}]
 
-  :create-session
-  (fn [{:keys [biff/base-url biff/secret biff.pipe.pathom/output]}]
-    (let [{:user/keys [customer-id]} (:session/user output)]
-      {:biff.pipe/next [(lib.pipe/http :post
-                                       "https://api.stripe.com/v1/billing_portal/sessions"
-                                       {:basic-auth [(secret :stripe/api-key)]
-                                        :form-params {:customer customer-id
-                                                      :return_url (str base-url (href page))}
-                                        :as :json
-                                        :socket-timeout 10000
-                                        :connection-timeout 10000})
-                        :redirect]}))
+  :post
+  (fn [{:keys [biff/base-url biff/secret biff.fx/pathom]}
+       {:keys [session/user]}]
+    (let [{:user/keys [customer-id]} user]
+      {:biff.fx/http {:method :post
+                      :url "https://api.stripe.com/v1/billing_portal/sessions"
+                      :basic-auth [(secret :stripe/api-key)]
+                      :form-params {:customer customer-id
+                                    :return_url (str base-url (href page))}
+                      :as :json
+                      :socket-timeout 10000
+                      :connection-timeout 10000}
+       :biff.fx/next :redirect}))
 
   :redirect
-  (fn [{:keys [biff.pipe.http/output]}]
+  (fn [{:keys [biff.fx/http]} _]
     {:status 303
-     :headers {"location" (get-in output [:body :url])}}))
+     :headers {"location" (get-in http [:body :url])}}))
 
-(defpost upgrade-premium
-  :start
+(fx/defroute upgrade-premium
+  :post
   (fn [_]
-    {:biff.pipe/next [(lib.pipe/pathom {} [{:session/user [:user/premium
-                                                           :user/email
-                                                           (? :user/customer-id)]}])
-                      :check-customer-id]})
+    {:biff.fx/pathom [{:session/user [:user/premium
+                                      :user/email
+                                      (? :user/customer-id)]}]
+     :biff.fx/next :check-customer-id})
 
   :check-customer-id
-  (fn [{:keys [biff/secret biff.pipe.pathom/output]}]
-    (let [{:user/keys [premium customer-id email]} (:session/user output)]
+  (fn [{:keys [biff/secret biff.fx/pathom]}]
+    (let [{:user/keys [premium customer-id email]} (:session/user pathom)]
       (cond
         premium
         {:status 303 :headers {"location" (href page)}}
 
         (not customer-id)
-        {:biff.pipe/next [(lib.pipe/http :post
-                                         "https://api.stripe.com/v1/customers"
-                                         {:basic-auth [(secret :stripe/api-key)]
-                                          :form-params {:email email}
-                                          :as :json})
-                          :create-session]}
+        {:biff.fx/http {:method :post
+                        :url "https://api.stripe.com/v1/customers"
+                        :basic-auth [(secret :stripe/api-key)]
+                        :form-params {:email email}
+                        :as :json}
+         :biff.fx/next :create-session}
 
         :else
-        {:biff.pipe/next [:create-session]
+        {:biff.fx/next :create-session
          :user/customer-id customer-id})))
 
   :create-session
   (fn [{:biff/keys [base-url secret]
-        :keys [session params
-               biff.pipe.http/output user/customer-id
-               stripe/quarter-price-id stripe/annual-price-id]}]
-    (let [customer-id (or customer-id (get-in output [:body :id]))
+        :keys [session
+               params
+               biff.fx/http
+               user/customer-id
+               stripe/quarter-price-id
+               stripe/annual-price-id]}]
+    (let [customer-id (or customer-id (get-in http [:body :id]))
           price-id (if (= (:plan params) "quarter")
                      quarter-price-id
                      annual-price-id)]
-      {:biff.pipe/next
-       (concat
-        (when output
-          [(lib.pipe/tx
-            [{:db/doc-type :user
-              :db/op :update
-              :xt/id (:uid session)
-              :user/customer-id customer-id}])])
-        [(lib.pipe/http
-          :post
-          "https://api.stripe.com/v1/checkout/sessions"
-          {:basic-auth [(secret :stripe/api-key)]
-           :multi-param-style :array
-           :form-params {:mode "subscription"
-                         :allow_promotion_codes true
-                         :customer customer-id
-                         "line_items[0][quantity]" 1
-                         "line_items[0][price]" price-id
-                         :success_url (str base-url (href page {:upgraded (:plan params)}))
-                         :cancel_url (str base-url (href page))}
-           :as :json
-           :socket-timeout 10000
-           :connection-timeout 10000})
-         :redirect])}))
+      [(when http
+         {:biff.fx/sqlite [{:update :user
+                            :set {:user/customer-id customer-id}
+                            :where [:= :user/id (:uid session)]}]})
+       {:biff.fx/http {:method :post
+                       :url "https://api.stripe.com/v1/checkout/sessions"
+                       :basic-auth [(secret :stripe/api-key)]
+                       :multi-param-style :array
+                       :form-params {:mode "subscription"
+                                     :allow_promotion_codes true
+                                     :customer customer-id
+                                     "line_items[0][quantity]" 1
+                                     "line_items[0][price]" price-id
+                                     :success_url (str base-url (href page {:upgraded (:plan params)}))
+                                     :cancel_url (str base-url (href page))}
+                       :as :json
+                       :socket-timeout 10000
+                       :connection-timeout 10000}
+        :biff.fx/next :redirect}]))
 
   :redirect
-  (fn [{:keys [biff.pipe.http/output]}]
+  (fn [{:keys [biff.fx/http]}]
     {:status 303
-     :headers {"location" (get-in output [:body :url])}}))
+     :headers {"location" (get-in http [:body :url])}}))
 
-(defpost export-data
-  :start
+(fx/defroute export-data
+  :post
   (fn [{:keys [session]}]
-    {:biff.pipe/next [(lib.pipe/queue :work.account/export-user-data
-                                      {:user/id (:uid session)})]
+    {:biff.fx/queue {:id :work.account/export-user-data
+                     :job {:user/id (:uid session)}}
      :status 204}))
 
-(defpost-pathom delete-account
-  [{:session/user [:xt/id
+(fx/defroute-pathom delete-account
+  [{:session/user [:user/id
                    :user/email
                    :user/account-deletable
                    (? :user/account-deletable-message)]}]
+
+  :post
   (fn [{:keys [headers session]} {:keys [session/user]}]
     (let [{:user/keys [email account-deletable account-deletable-message]} user]
       (cond
@@ -213,7 +206,8 @@
                                                              "was incorrect.")})}}
 
         :else
-        {:biff.pipe/next [(lib.pipe/queue :work.account/delete-account {:user/id (:xt/id user)})]
+        {:biff.fx/queue {:id :work.account/delete-account
+                         :job {:user/id (:user/id user)}}
          :status 204
          :headers {"hx-redirect" (href account-deleted)}
          :session {}}))))
@@ -222,7 +216,7 @@
   (.format local-time (DateTimeFormatter/ofPattern "h:mm a")))
 
 (defresolver main-settings [{:keys [session/user]}]
-  {::pco/input [{(? :session/user) [:xt/id
+  {::pco/input [{(? :session/user) [:user/id
                                     :user/email
                                     :user/digest-days
                                     :user/send-digest-at
@@ -263,7 +257,9 @@
 
 (defresolver premium [{:keys [session/user]}]
   {::pco/input [{(? :session/user) [(? :user/plan)
-                                    (? :user/cancel-at)]}]}
+                                    (? :user/cancel-at)
+                                    :user/premium
+                                    :user/timezone]}]}
   {::premium
    (let [{:user/keys [premium plan cancel-at timezone]} user]
      (ui/section
@@ -274,14 +270,13 @@
           [:div
            (if cancel-at
              [:<> "You're on the premium plan until "
-              (.format (.atZone cancel-at timezone)
-                       (DateTimeFormatter/ofPattern "d MMMM yyyy"))
+              (tick/format "d MMMM yyyy" (tick/in cancel-at (tick/zone timezone)))
               ". After that, you'll be downgraded to the free plan. "]
              [:<>
               "You're on the "
               (case plan
-                :quarter "$30 / 3 months"
-                :annual "$60 / 12 months"
+                :user.plan/quarter "$30 / 3 months"
+                :user.plan/annual "$60 / 12 months"
                 "premium")
               " plan. "])
            (biff/form
@@ -329,16 +324,22 @@
                     {:_ (str "on click call alert('" account-deletable-message "')")}))
         "Delete account")))})
 
-(defget page "/settings"
+(fx/defroute-pathom page "/settings"
   [:app.shell/app-shell
+   {(? :session/user) [:user/id]}
    ::main-settings
    ::premium
    ::account]
-  (fn [{:keys [params]} {:keys [app.shell/app-shell] ::keys [main-settings premium account]}]
+
+  :get
+  (fn [{:keys [params]} {:keys [app.shell/app-shell
+                                session/user]
+                         ::keys [main-settings premium account]}]
     (app-shell
      {:title "Settings"}
      (ui/page-header {:title "Settings"})
      [:fieldset.disabled:opacity-60
+      {:disabled (when-not user "disabled")}
       (ui/page-well main-settings
                     premium
                     account)]
@@ -354,30 +355,24 @@
   ["/unsubscribed"
    {:get (fn [_] (ui/plain-page {} "You have been unsubscribed."))}])
 
-(def click-unsubscribe-route
-  ["/unsubscribe/:ewt"
-   {:get
-    (fn [{:keys [uri]}]
-      [:html
-       [:body
-        (biff/form {:action uri})
-        [:script (biff/unsafe "document.querySelector('form').submit();")]]])
+(fx/defroute click-unsubscribe-route "/unsubscribe/:ewt"
+  :get
+  (fn [{:keys [uri]}]
+    [:html
+     [:body
+      (biff/form {:action uri})
+      [:script (biff/unsafe "document.querySelector('form').submit();")]]])
 
-    :post
-    (lib.route/wrap-nippy-params
-     (lib.pipe/make
-      :start
-      (fn [{:biff/keys [safe-params]}]
-        (let [{:keys [action user/id]} safe-params]
-          (if (not= action :action/unsubscribe)
-            (ui/on-error {:status 400})
-            {:biff.pipe/next [(lib.pipe/tx
-                               [{:db/doc-type :user
-                                 :db/op :update
-                                 :xt/id id
-                                 :user/digest-days #{}}])]
-             :status 303
-             :headers {"location" (href unsubscribe-success)}})))))}])
+  :post
+  (fn [{:biff/keys [safe-params]}]
+    (let [{:keys [action user/id]} safe-params]
+      (if (not= action :action/unsubscribe)
+        (ui/on-error {:status 400})
+        {:biff.fx/sqlite [{:update :user
+                          :set {:user/digest-days #{}}
+                          :where [:= :user/id id]}]
+         :status 303
+         :headers {"location" (href unsubscribe-success)}}))))
 
 (def parser-overrides
   {:user/digest-days (fn [x]
