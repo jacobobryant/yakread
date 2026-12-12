@@ -1,13 +1,10 @@
 {:paths ["src" "resources" "target/resources" "target/classes"]
- :deps {com.biffweb/biff                    {:git/url "https://github.com/jacobobryant/biff"
-                                             :git/sha "0e1e207df27acb1758ec3604eb56af50b7bb47ea"
-                                             ;:local/root "/home/jacob/dev/biff"
+ :deps {com.biffweb/biff                    {:local/root "vendor/biff" ; biff @ 0e1e207, see vendor/README.md
                                              :exclusions [com.xtdb/xtdb-core
                                                           com.xtdb/xtdb-jdbc
                                                           com.xtdb/xtdb-rocksdb
                                                           org.postgresql/postgresql]}
-        io.github.jacobobryant/biff.sqlite  {:git/url "git@github.com:jacobobryant/biff.sqlite.git"
-                                             :git/sha "64a643552385210fa98db6d2756bb19e18684bea"}
+        io.github.jacobobryant/biff.sqlite  {:local/root "vendor/biff.sqlite"} ; @ 64a6435, see vendor/README.md
 
         vouch-opensource/fugato             {:git/url "https://github.com/vouch-opensource/fugato"
                                              :git/sha "4c1f687bca84f1f7777f347acdaafd49c182eae0"}
@@ -65,9 +62,7 @@
         ;; sqlite (biff.sqlite brings sqlite-jdbc, next.jdbc, honeysql, HikariCP)
         }
  :aliases
- {:run {:extra-deps {com.biffweb/tasks {:git/url "https://github.com/jacobobryant/biff",
-                                        :git/sha "c53c273c7e1a1773a57f9df6750a7c4448e47052"
-                                        :deps/root "libs/tasks"}}
+ {:run {:extra-deps {com.biffweb/tasks {:local/root "vendor/biff-tasks"}}
         :extra-paths ["dev" "test"]
         :jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
                    "-Dio.netty.tryReflectionSetAccessible=true"
