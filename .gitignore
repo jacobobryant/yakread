@@ -30,3 +30,5 @@ test-results/
 playwright-report/
 package-lock.json
 
+# The JS reference libraries for tests are pinned, including transitive deps
+!test/js-reference/package-lock.json

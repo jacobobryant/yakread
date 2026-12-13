@@ -31,6 +31,7 @@
         babashka/process                    {:mvn/version "0.1.8"}
         org.clojure/data.csv                {:mvn/version "1.0.0"}
         org.jsoup/jsoup                     {:mvn/version "1.11.3"}
+        nu.validator/htmlparser             {:mvn/version "1.4.16"}
         com.stripe/stripe-java              {:mvn/version "22.10.0"}
         cld/cld                             {:mvn/version "0.1.0"}
 
@@ -62,7 +63,17 @@
         ;; sqlite (biff.sqlite brings sqlite-jdbc, next.jdbc, honeysql, HikariCP)
         }
  :aliases
- {:run {:extra-deps {com.biffweb/tasks {:local/root "vendor/biff-tasks"}}
+ {;; clojure.test suites, e.g. the Readability and juice ports:
+  ;;   clj -X:test :nses '[com.yakread.lib.readability-test]'
+  ;; The comparisons against the JS libraries need `npm ci` in test/js-reference.
+  :test {:extra-paths ["test"]
+         :extra-deps {io.github.cognitect-labs/test-runner {:git/tag "v0.5.1" :git/sha "dfb30dd"}
+                      org.clojure/test.check {:mvn/version "1.1.1"}}
+         :jvm-opts ["-Xss16m"]
+         :exec-fn cognitect.test-runner.api/test
+         :exec-args {:dirs ["test"]
+                     :patterns ["com[.]yakread[.]lib[.](readability|juice)-test"]}}
+  :run {:extra-deps {com.biffweb/tasks {:local/root "vendor/biff-tasks"}}
         :extra-paths ["dev" "test"]
         :jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
                    "-Dio.netty.tryReflectionSetAccessible=true"
