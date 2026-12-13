@@ -48,13 +48,13 @@
         nil
         #_(log/warn "Rejected incoming email for"
                   (str (str/lower-case (:username message)) "@" (:domain message)))
-        {:com.yakread.fx/js {:fn-name "juice" :input {:html html} :catch-exceptions true}
+        {:com.yakread.fx/juice {:html html}
          :biff.fx/next :end
          ::url (infer-post-url (:headers message) html)})))
 
   :end
   (fn [{:keys [biff.smtp/message biff/query biff/now ::url]
-        {:keys [html exception]} :com.yakread.fx/js}]
+        {:keys [html exception]} :com.yakread.fx/juice}]
     (if-not html
       (do
         (if exception

@@ -33,12 +33,9 @@
    {:invalid-domain nil,
     :invalid-username nil,
     :valid
-    {:com.yakread.fx/js
-     {:fn-name "juice",
-      :input
-      {:html
-       "<!DOCTYPE html><html><head><title></title></head><body><div>the quick brown fox jumps over the lazy dog</div></body></html>"},
-      :catch-exceptions true},
+    {:com.yakread.fx/juice
+     {:html
+      "<!DOCTYPE html><html><head><title></title></head><body><div>the quick brown fox jumps over the lazy dog</div></body></html>"},
      :biff.fx/next :end,
      :com.yakread.smtp/url "https://example.com/p/example-post"}}}
   _
@@ -67,7 +64,7 @@
       {:biff.smtp/message message,
        :biff/now (t/zdt 2000),
        :com.yakread.smtp/url "https://example.com/p/example-post",
-       :com.yakread.fx/js {:html html}})
+       :com.yakread.fx/juice {:html html}})
      :end)),
    :result
    [{:biff.fx/s3
@@ -127,7 +124,7 @@
       {:biff.smtp/message message,
        :biff/now (t/zdt 2000),
        :com.yakread.smtp/url "https://example.com/p/example-post",
-       :com.yakread.fx/js {:html html}})
+       :com.yakread.fx/juice {:html html}})
      :end)),
    :result
    [{:biff.fx/s3

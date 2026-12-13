@@ -45,14 +45,13 @@
       {::error "Content too large (>10MB)."}
 
       :else
-      {:com.yakread.fx/js {:fn-name "readability"
-                           :input {:url url :html (:body http)}}
+      {:com.yakread.fx/readability {:url url :html (:body http)}
        :biff.fx/next :handle-readability
        ::raw-html (:body http)}))
 
   :handle-readability
   (fn [{:keys [::url ::from-address ::from-name ::to-address ::subject ::raw-html]
-        {:keys [content title]} :com.yakread.fx/js}]
+        {:keys [content title]} :com.yakread.fx/readability}]
     (let [html (or content raw-html)]
       (if (empty? html)
         {::error "Failed to extract content from URL."}

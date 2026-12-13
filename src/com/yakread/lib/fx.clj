@@ -1,6 +1,5 @@
 (ns com.yakread.lib.fx
   (:require
-   [cheshire.core :as cheshire]
    [clj-http.client :as http]
    [clojure.java.io :as io]
    [clojure.java.shell :as shell]
@@ -8,6 +7,8 @@
    [com.biffweb :as biff]
    [com.wsscode.pathom3.interface.eql :as p.eql]
    [com.biffweb.sqlite :as biff.sqlite]
+   [com.yakread.lib.juice :as lib.juice]
+   [com.yakread.lib.readability :as lib.readability]
    [com.yakread.lib.s3 :as lib.s3]))
 
 (defn- truncate-str
@@ -163,36 +164,20 @@
   (let [machine-name (keyword (str *ns*) (str sym))]
     `(def ~sym (machine ~machine-name ~@args))))
 
-(defn call-js [{:biff/keys [secret] :as ctx} params]
-  (let [{:keys [base-url fn-name input local catch-exceptions]}
-        (merge (biff/select-ns-as ctx 'com.yakread.fx.js nil) params)]
-    (try
-      (if local
-        (-> (biff/sh
-             "node" "-e" "console.log(JSON.stringify(require('./main.js').main(JSON.parse(fs.readFileSync(0)))))"
-             :dir (str "cloud-fns/packages/yakread/" fn-name)
-             :in (cheshire/generate-string input))
-            (cheshire/parse-string true)
-            :body)
-        (-> (str base-url fn-name)
-            (http/post {:headers {"X-Require-Whisk-Auth" (secret :com.yakread.fx.js/secret)}
-                        :as :json
-                        :form-params input
-                        :socket-timeout 10000
-                        :connection-timeout 10000
-                        :throw-exceptions (not catch-exceptions)})
-            :body))
-      (catch Exception e
-        (if catch-exceptions
-          {:exception e}
-          (throw e))))))
+(defn- readability
+  "Extracts the main content from {:keys [html url]}, like Readability.js on a jsdom
+   document. nil if there isn't any."
+  [_ctx {:keys [html url]}]
+  (lib.readability/parse html {:url url}))
 
-(comment
-  (for [local [true false]]
-    (call-js @com.yakread/system
-             {:fn-name "readability",
-              :input {:url "https://example.com?foo=bar", :html "hello"}
-              :local local})))
+(defn- juice
+  "Inlines the CSS in {:keys [html]}. Returns {:html ...}, or {:exception e} if juice
+   threw."
+  [_ctx {:keys [html]}]
+  (try
+    {:html (lib.juice/juice html)}
+    (catch Exception e
+      {:exception e})))
 
 (defn- http* [request]
   (try
@@ -275,4 +260,5 @@
                     (apply shell/sh args))
    :biff.fx/delete-files (fn [_ctx path]
                            (run! io/delete-file (reverse (file-seq (io/file path)))))
-   :com.yakread.fx/js call-js})
+   :com.yakread.fx/readability readability
+   :com.yakread.fx/juice juice})

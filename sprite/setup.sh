@@ -80,7 +80,6 @@ echo "=== Downloading vendor JS dependencies ==="
 
 echo "=== Installing npm dependencies ==="
 npm install
-cd cloud-fns/packages/yakread/readability && npm install && cd "$REPO_DIR"
 
 echo "=== Downloading Clojure dependencies ==="
 clojure -P -M:dev-server
@@ -103,7 +102,6 @@ S3_IMAGES_BUCKET=yakread-images
 S3_IMAGES_EDGE=http://localhost:9000/yakread-images
 S3_EXPORT_BUCKET=yakread-export
 S3_EXPORT_EDGE=http://localhost:9000/yakread-export
-CLOUD_FN_LOCAL=true
 EOF
   echo "config.env created"
 else
