@@ -123,8 +123,10 @@
 
 (deftest api-test
   (testing "maxElemsToParse"
+    ;; Upstream expects 2 here because its tests use JSDOMParser; jsdom (which yakread used)
+    ;; also creates <head> and <body>, so it finds 4.
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                          #"Aborting parsing document; 2 elements found"
+                          #"Aborting parsing document; 4 elements found"
                           (readability/parse "<html><div>yo</div></html>"
                                              {:url fake-url :max-elems-to-parse 1}))))
   (testing "keepClasses"
