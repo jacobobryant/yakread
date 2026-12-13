@@ -172,11 +172,13 @@
 
 (defn- juice
   "Inlines the CSS in {:keys [html]}. Returns {:html ...}, or {:exception e} if juice
-   threw."
+   threw (or the HTML was nested too deeply)."
   [_ctx {:keys [html]}]
   (try
     {:html (lib.juice/juice html)}
     (catch Exception e
+      {:exception e})
+    (catch StackOverflowError e
       {:exception e})))
 
 (defn- http* [request]

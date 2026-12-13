@@ -664,14 +664,35 @@
           html
           (range (.size lookup))))
 
+(defn- call-with-big-stack
+  "Calls f on a thread with a 64 MB stack and returns its result. The HTML code recurses
+   once per level of nesting, like the JS libraries do, and a default JVM thread stack
+   overflows on HTML that V8 handles."
+  [f]
+  (let [result (promise)
+        thread (Thread. nil
+                        (fn []
+                          (deliver result (try
+                                            {:value (f)}
+                                            (catch Throwable t
+                                              {:error t}))))
+                        "juice"
+                        (* 64 1024 1024))]
+    (.start thread)
+    (let [{:keys [value error]} @result]
+      (when error (throw error))
+      value)))
+
 (defn- run-cheerio [html options f]
   (when (:xml-mode options)
     (throw (ex-info "xmlMode isn't supported" {})))
-  (let [lookup (ArrayList.)
-        code-blocks (merge default-code-blocks (:code-blocks options))
-        doc (html/parse (encode-code-blocks html code-blocks lookup))]
-    (f doc)
-    (decode-code-blocks (html/render doc) lookup)))
+  (call-with-big-stack
+   (fn []
+     (let [lookup (ArrayList.)
+           code-blocks (merge default-code-blocks (:code-blocks options))
+           doc (html/parse (encode-code-blocks html code-blocks lookup))]
+       (f doc)
+       (decode-code-blocks (html/render doc) lookup)))))
 
 (defn juice
   "Like juice(html, options) in JS: inlines the CSS from the document's <style> tags (and
