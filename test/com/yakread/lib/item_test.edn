@@ -122,17 +122,13 @@
         :body 2000000}},
       :params {:item/url "url"}}},
     :success
-    {:com.yakread.fx/js
-     {:fn-name "readability",
-      :input {:url "url?foo=bar", :html "hello"}},
+    {:com.yakread.fx/readability {:url "url?foo=bar", :html "hello"},
      :biff.fx/next :handle-readability,
      :com.yakread.lib.item/url "url?foo=bar",
      :com.yakread.lib.item/final-url "url",
      :com.yakread.lib.item/raw-html "hello"},
     :success-with-redirect
-    {:com.yakread.fx/js
-     {:fn-name "readability",
-      :input {:url "url?foo=bar", :html "hello"}},
+    {:com.yakread.fx/readability {:url "url?foo=bar", :html "hello"},
      :biff.fx/next :handle-readability,
      :com.yakread.lib.item/url "url?foo=bar",
      :com.yakread.lib.item/final-url "url4",
@@ -161,7 +157,7 @@
           "<html><head>"
           "<meta content=\"https://example.com/some-image.png\" property=\"og:image\">"
           "</head><body>hello</body></html>"),
-         :com.yakread.fx/js
+         :com.yakread.fx/readability
          {:content (apply str (repeat 201 "hello"))}}))
       (clojure.walk/postwalk
        (fn
@@ -201,7 +197,7 @@
        {:com.yakread.lib.item/url "url",
         :com.yakread.lib.item/raw-html
         "<html><head><meta content=\"https://example.com/so…",
-        :com.yakread.fx/js
+        :com.yakread.fx/readability
         {:content
          "hellohellohellohellohellohellohellohellohellohell…"}},
        :params

@@ -79,12 +79,6 @@
  :yakread.s3.errors/origin  #biff/env S3_ERRORS_ORIGIN
  :yakread.s3.errors/bucket  #biff/env S3_ERRORS_BUCKET
 
- :yakread.pipe.js/base-url #biff/env CLOUD_FN_BASE_URL
- :yakread.pipe.js/secret   #biff/secret CLOUD_FN_SECRET
- :com.yakread.fx.js/base-url #biff/env CLOUD_FN_BASE_URL
- :com.yakread.fx.js/secret   #biff/secret CLOUD_FN_SECRET
- :com.yakread.fx.js/local     #biff/env CLOUD_FN_LOCAL
-
  :yakread.work.sync-all-feeds/enabled      #boolean #or [#biff/env ENABLE_SYNC_FEEDS "false"]
  :yakread.work.queue-add-candidate/enabled #boolean #or [#biff/env ENABLE_ADD_CANDIDATES "false"]
  :yakread.work.digest/enabled              #boolean #or [#biff/env ENABLE_SEND_DIGESTS "false"]

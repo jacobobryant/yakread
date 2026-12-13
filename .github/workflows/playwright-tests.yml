@@ -51,9 +51,6 @@ jobs:
       - name: Install npm dependencies
         run: npm install
 
-      - name: Install cloud function dependencies
-        run: cd cloud-fns/packages/yakread/readability && npm install
-
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
@@ -84,7 +81,6 @@ jobs:
             'S3_IMAGES_EDGE=http://localhost:9000/yakread-images' \
             'S3_EXPORT_BUCKET=yakread-export' \
             'S3_EXPORT_EDGE=http://localhost:9000/yakread-export' \
-            'CLOUD_FN_LOCAL=true' \
             > config.env
 
       - name: Start Yakread server

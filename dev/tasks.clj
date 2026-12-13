@@ -29,9 +29,6 @@
   (println "Run `stripe login` if this fails")
   (process/shell {} "stripe" "listen" "--forward-to" "localhost:8080/stripe/webhook"))
 
-(defn fn-deploy []
-  (process/shell {} "doctl" "serverless" "deploy" "cloud-fns"))
-
 (defn javac []
   (sh/sh "javac"
          "--release" "17"
@@ -122,7 +119,6 @@
    "dev"         #'dev
    "deploy"      #'deploy
    "restart"     #'restart
-   "logs"        #'logs
-   "fn-deploy"   #'fn-deploy})
+   "logs"        #'logs})
 
 (def tasks (merge tasks/tasks custom-tasks))

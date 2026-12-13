@@ -1,0 +1,10 @@
+{
+  "name": "yakread-js-reference",
+  "private": true,
+  "description": "Reference JS implementations, used only by the Clojure port's generative tests",
+  "dependencies": {
+    "@mozilla/readability": "0.4.4",
+    "jsdom": "21.1.2",
+    "juice": "8.1.0"
+  }
+}

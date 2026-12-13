@@ -39,8 +39,7 @@
                   (some-> http :headers (get "Content-Type") (str/includes? "text"))
                   (< (count (:body http)) (* 1000 1000)))
        (on-error ctx {:item/url (:url http)})
-       {:com.yakread.fx/js {:fn-name "readability"
-                            :input {:url (:url http) :html (:body http)}}
+       {:com.yakread.fx/readability {:url (:url http) :html (:body http)}
         :biff.fx/next :handle-readability
         ::url (:url http)
         ::final-url (str/replace (or (last (:trace-redirects http)) (:url http))
@@ -49,7 +48,7 @@
 
    :handle-readability
    (fn [{:keys [::url ::final-url ::raw-html biff/now]
-         {:keys [content title byline length siteName textContent]} :com.yakread.fx/js
+         {:keys [content title byline length siteName textContent]} :com.yakread.fx/readability
          :as ctx}]
      (if (empty? content)
        (on-error ctx {:item/url url})
