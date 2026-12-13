@@ -321,7 +321,7 @@
           (pr-str (select-keys result [:fail :shrunk :seed]))))))
 
 (def gen-options
-  (gen/fmap (fn [vs] (into {} (remove (comp nil? val)) vs))
+  (gen/fmap (fn [vs] (into {} (remove (comp nil? second)) vs))
             (gen/tuple
              (gen/tuple (gen/return "applyStyleTags") (gen/elements [nil true false]))
              (gen/tuple (gen/return "removeStyleTags") (gen/elements [nil true false]))
